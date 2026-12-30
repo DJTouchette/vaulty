@@ -427,12 +427,17 @@ func TestAlsoInject(t *testing.T) {
 	d.vaults[""].Set("DB_NAME", "orders-production")
 	req := Request{Command: echoEnvCmd("DB_NAME"), Secrets: []string{"DB_URL"}}
 
-	if resp := d.handleExec(context.Background(), req); resp.OK || !strings.Contains(resp.Error, "DB_NAME has no policy") {
-		t.Errorf("the second secret's own policy must apply, got %+v", resp)
-	}
-	d.config.Secrets["DB_NAME"] = policy.SecretPolicy{AllowedCommands: []string{testBinary()}}
-	if resp := d.handleExec(context.Background(), req); !resp.OK || !strings.Contains(resp.Stdout, "orders-production") && !strings.Contains(resp.Stdout, "VAULTY:DB_NAME") {
+	d.redactor = newRedactor(d.vaults)
+	if resp := d.handleExec(context.Background(), req); !resp.OK || !strings.Contains(resp.Stdout, "[VAULTY:DB_NAME]") {
 		t.Errorf("DB_NAME was not injected: %+v", resp)
+	}
+	alone := Request{Command: echoEnvCmd("DB_NAME"), Secrets: []string{"DB_NAME"}}
+	if resp := d.handleExec(context.Background(), alone); resp.OK || !strings.Contains(resp.Error, "no policy") {
+		t.Errorf("on its own it needs a policy, got %+v", resp)
+	}
+	d.config.Secrets["DB_NAME"] = policy.SecretPolicy{AllowedCommands: []string{"psql"}}
+	if resp := d.handleExec(context.Background(), req); resp.OK {
+		t.Error("a policy of its own must still apply")
 	}
 }
 

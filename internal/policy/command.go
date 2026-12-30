@@ -84,6 +84,14 @@ func (c *Config) ExpandSecrets(names []string) []string {
 	return out
 }
 
+// isCompanion reports whether another of the secrets being used injects name
+// alongside itself. That secret's limits then cover both.
+func (c *Config) isCompanion(name string, names []string) bool {
+	return slices.ContainsFunc(names, func(n string) bool {
+		return n != name && slices.Contains(c.GetSecretPolicy(n).AlsoInject, name)
+	})
+}
+
 // PlanCommand decides whether cmd may use the named secrets, and how it runs.
 //
 // It returns the arguments to run directly, or nil when the line should go to a
@@ -97,6 +105,9 @@ func (c *Config) PlanCommand(names []string, cmd Command) (argv []Word, denied s
 	for _, name := range names {
 		sp, err := c.requirePolicy(name)
 		if err != nil {
+			if c.isCompanion(name, names) {
+				continue // listing it in also_inject is the permission
+			}
 			return nil, name, err
 		}
 		if len(sp.AllowedCommands) == 0 && len(sp.AllowedDomains) > 0 {

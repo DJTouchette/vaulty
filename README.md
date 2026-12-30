@@ -2,7 +2,7 @@
 
 Vaulty lets an AI coding agent use your API keys without being handed them.
 
-You store secrets in an encrypted vault on your machine. The agent asks Vaulty to make an HTTP request or run a command with a secret, by name. Vaulty checks the policy you set, adds the secret, and removes its value from the output before the agent sees it.
+You store secrets in an encrypted vault on your machine and say what each one is for. The agent asks Vaulty to make an HTTP request or run a command with a secret, by name. Vaulty checks your limits, adds the secret, and removes its value from the output before the agent sees it.
 
 Everything runs locally, with no account or telemetry. Vaulty works on its own, as an MCP server, or inside [Rivet](https://github.com/djtouchette/rivet) as the `vaulty.*` tools.
 
@@ -21,8 +21,8 @@ Prebuilt binaries for Linux, macOS and Windows are on the [releases page](https:
 ```bash
 vaulty init                                    # create the vault, choose a passphrase
 
-# Set a limit for both kinds of use. See "Policies" below.
-vaulty set STRIPE_SECRET_KEY --domains api.stripe.com --commands stripe
+# Say what each secret may be used for
+vaulty set STRIPE_SECRET_KEY --domains api.stripe.com
 vaulty set DATABASE_URL --commands psql,prisma
 
 vaulty start                                   # unlock the vault in a background daemon
@@ -34,18 +34,18 @@ vaulty list                                    # names and policies, never value
 vaulty stop                                    # lock it again
 ```
 
-`vaulty set` asks for the value, so it stays out of your shell history. Running `set` on an existing secret replaces its policy as well; use `vaulty rotate` to change only the value.
+`vaulty set` asks for the value, so it stays out of your shell history. You can also pipe one in, including multi-line values such as keys: `vaulty set DEPLOY_KEY < id_ed25519`.
 
-- `proxy` and `exec` need the daemon to be running.
-- The daemon reads the vault and config when it starts. Restart it after `set`, `rotate` or `remove`.
-- `exec` runs in the directory where you started the daemon, not your current one.
+- `proxy` and `exec` need the daemon. Changes made with `set`, `allow`, `rotate`, `remove` and `import` reach it at once.
+- `exec` runs in your current directory and keeps going until the command finishes or you press Ctrl-C.
+- To change a secret's limits, use `vaulty allow`. To change only its value, use `vaulty rotate`.
 - The daemon locks itself after `idle_timeout` (8 hours by default).
 
 ### Passphrase
 
 Vaulty looks for a way to unlock the vault in this order: an age identity file (`--identity` or `VAULTY_IDENTITY`), the OS keychain, `VAULTY_PASSPHRASE`, then a prompt.
 
-`vaulty keychain save` stores the passphrase in your keychain. You need the keychain or `VAULTY_PASSPHRASE` for anything without a terminal, including the MCP server and piping a value into `vaulty set`.
+`vaulty keychain save` stores the passphrase in your keychain. You need the keychain or `VAULTY_PASSPHRASE` for anything without a terminal, including the MCP server.
 
 ## Using it from an agent
 
@@ -59,21 +59,22 @@ Rivet has Vaulty built in. Once a vault exists, its `vaulty.*` tools appear auto
 vaulty mcp init        # adds Vaulty to .mcp.json in this directory
 ```
 
-Your MCP client starts the server itself. It reads the vault directly, so it doesn't need the daemon.
+Your MCP client starts the server itself. It opens the vault directly, so it doesn't need the daemon, and it notices when you add or change a secret.
 
 | Tool | Does |
 |------|------|
 | `vaulty_request` | Makes an HTTP request with a secret |
-| `vaulty_exec` | Runs a shell command with secrets as environment variables |
+| `vaulty_exec` | Runs a command with secrets as environment variables |
 | `vaulty_list`, `vaulty_secret_metadata`, `vaulty_list_services` | Show names and policies, never values |
 | `vaulty_check_access` | Lists the secrets allowed for a URL |
-| `vaulty_approve`, `vaulty_pending` | Confirm or list uses that are waiting |
 
-Unless a secret has `auto_approve = true`, each use has to be confirmed with `vaulty_approve` within 5 minutes. **The agent can make that call itself.** To put a person in the loop, have your MCP client ask before it runs `vaulty_approve`.
+**You approve each use.** Vaulty has your MCP client show you the exact command or URL, and waits up to 5 minutes for your answer. The agent can't see or answer that prompt.
+
+This needs a client that supports MCP elicitation. Without it, the use is refused. Set `auto_approve = true` on a secret to skip the question.
 
 ## Policies
 
-Policies live in `vaulty.toml`. It holds no secret values, so it is safe to commit. Vaulty uses the first file it finds in `./`, `./.vaulty/` or `~/.config/vaulty/`. YAML works too.
+Policies live in `vaulty.toml`, which `set` and `allow` edit for you. It holds no secret values, so it is safe to commit. Vaulty uses the first file it finds in `./`, `./.vaulty/` or `~/.config/vaulty/`. YAML works too.
 
 ```toml
 [vault]
@@ -86,7 +87,6 @@ notifications = true           # desktop notification when a use is denied
 [secrets.STRIPE_SECRET_KEY]
 description = "Stripe live key"            # shown to agents
 allowed_domains = ["api.stripe.com"]
-allowed_commands = ["stripe"]
 inject_as = "bearer"
 
 [secrets.DATABASE_URL]
@@ -95,15 +95,33 @@ allowed_commands = ["psql", "prisma"]
 
 | Setting | Controls |
 |---------|----------|
-| `allowed_domains` | Hosts `proxy` may send the secret to. Exact match, so list each subdomain |
-| `allowed_commands` | Commands `exec` may give the secret to |
+| `allowed_domains` | Hosts `proxy` may send the secret to |
+| `allowed_commands` | Programs `exec` may give the secret to |
 | `inject_as` | How `proxy` sends it: `bearer` (default), `basic`, `header` (with `header_name`) or `query` (as `key=`) |
-| `auto_approve` | Skips confirmation in the MCP server |
+| `also_inject` | Other secrets `exec` adds alongside this one, such as an AWS key ID |
+| `auto_approve` | Skips the approval prompt in the MCP server |
 
-Two things to know:
+**Which uses are allowed**
 
-- **An empty list allows everything.** The two lists are separate: a secret with only `allowed_domains` can still be used by *any* `exec` command.
-- **`allowed_commands` is a plain text match**, not a check of which program runs. Allowing `psql` also allows `echo psql; anything-else`. It catches mistakes, not intent.
+| The secret has | `proxy` | `exec` |
+|----------------|---------|--------|
+| No `[secrets.NAME]` entry, such as after an import | Refused | Refused |
+| Only domains | Those hosts | Refused |
+| Only commands | Refused | Those commands |
+| Both lists | Those hosts | Those commands |
+| An entry with neither list | Any https host | Any command |
+
+**Domains** match exactly, so list each subdomain. Add a port (`localhost:3000`) to allow only that one. Requests must use https, except to your own machine or to an entry written as `http://host`. Redirects to another host are returned, not followed.
+
+**Commands** match the program itself, found through your `PATH`. `psql` doesn't allow `./psql` or `echo psql`. An entry can include arguments (`aws s3`) or be a full path. Package runners are understood, so `prisma` also allows `npx prisma` and `pnpm exec prisma`.
+
+A secret with `allowed_commands` runs without a shell, so its commands can't use pipes, redirects, `&&` or `$(...)`. Write `$NAME` where you need the value, in single quotes so your own shell leaves it alone:
+
+```bash
+vaulty exec --secret DATABASE_URL -- psql '$DATABASE_URL' -c 'select 1'
+```
+
+**After editing `vaulty.toml` by hand,** run `vaulty reload` for the daemon, or restart your MCP client. Reloading needs your passphrase or key, so that an agent can't loosen a limit by editing the file.
 
 There is an annotated example in [`vaulty.example.toml`](vaulty.example.toml), and ready-made policies for common services in [`templates/`](templates/).
 
@@ -113,50 +131,57 @@ There is an annotated example in [`vaulty.example.toml`](vaulty.example.toml), a
 
 - Encrypts the vault with [age](https://age-encryption.org/), using a passphrase or team keys.
 - Keeps secret values out of the agent's context, your MCP config and `.env` files.
-- Replaces values in output with `[VAULTY:NAME]`, including their base64 and URL-encoded forms.
-- Refuses `proxy` requests to hosts that aren't on the secret's list.
+- Replaces values in output with `[VAULTY:NAME]`, including their base64, hex, URL-encoded and JSON-escaped forms.
+- Enforces each secret's limits before using it.
+- Keeps the vault's passphrase away from the commands it runs.
+- Asks for a token on its HTTP port and refuses web pages.
 - Logs each use and each denial to `~/.config/vaulty/audit.log`, without values.
 - Clears stored secrets from memory when it stops.
 
 **What it doesn't do**
 
-- **Contain a command.** A program run by `exec` has the real secret and can send it anywhere or write it to a file. Redaction only covers its output, and only the forms above. A reversed or split value gets through.
-- **Tell you from the agent.** Any process running as you can use the running daemon, and any local process can reach its HTTP port. Set `http_port = 0` if you only need the socket.
-- **Hide your exports.** If the agent has a shell and the vault can be unlocked without a prompt, it can run the export commands below.
+- **Contain a command.** An allowed program has the real secret and can send it anywhere or write it to a file. Some can run other programs, such as `psql` with `\!`, and `npx` runs whatever is in `node_modules`. Redaction only covers output, and only the forms above. A reversed or split value gets through.
+- **Tell you from the agent.** Any process running as you can use the running daemon, within the limits you set. Approval prompts exist only in the MCP server.
+- **Protect an unlocked vault.** If the agent has a shell and the vault opens without a prompt, through the keychain or `VAULTY_PASSPHRASE`, it can export your secrets or change their limits. Where that matters, leave the passphrase out of both and type it into `vaulty start`.
 
-So use keys with the least access that works, prefer `proxy` to `exec`, and set both lists on every secret.
+So use keys with the least access that works, and prefer `proxy` to `exec`.
+
+The HTTP port is for tools that can't use the socket. They send the contents of `~/.config/vaulty/daemon.token` as a bearer token. Set `http_port = 0` to turn it off.
 
 ## Teams
 
 A vault can be encrypted to several people's age keys instead of a shared passphrase:
 
 ```bash
-age-keygen -o ~/age-key.txt          # each person, once
-vaulty team add age1abc...           # add each public key
-vaulty team list
-vaulty set SOME_KEY --domains api.example.com   # saving re-encrypts for the new list
+age-keygen -o ~/age-key.txt            # each person, once
+export VAULTY_IDENTITY=~/age-key.txt   # each person, to unlock
 
-export VAULTY_IDENTITY=~/age-key.txt # each person, to unlock
-vaulty start
+vaulty team add ~/age-key.txt          # your own key first; switches from the passphrase to keys
+vaulty team add age1abc...             # then each public key
+vaulty team list
 ```
 
-**`team add` and `team remove` only change the list.** The vault is re-encrypted for that list the next time you save a secret with `set` or `rotate`. Until then a new member can't open it and a removed one still can. After the first re-encryption, the passphrase no longer works.
+Adding or removing a key re-encrypts the vault straight away. Vaulty refuses a change that would lock you out. Removing the last key goes back to a passphrase.
 
-Share the vault file, the `.vaulty/recipients` file next to it, and `vaulty.toml`. Keep private keys to yourself.
+Share the vault file, the `recipients` file next to it, and `vaulty.toml`. Keep private keys to yourself.
 
-After `vaulty team remove <key>`, rotate every secret that person could read. That re-encrypts the vault, and they may have kept a copy.
+After `vaulty team remove <key>`, rotate every secret that person could read, because they may have kept a copy.
+
+Named vaults share one list of keys. After a change, the others are re-encrypted the next time you save a secret in them.
 
 ## Moving secrets in and out
 
 | Format | Import | Export |
 |--------|--------|--------|
 | Encrypted snapshot | `import --from <file>` | `export --out <file>` |
-| `.env` | `import-env <file>` | `export-env` (add `--reveal` for values) |
+| `.env` | `import-env <file>` | `export-env` |
 | Docker Compose | `import-docker <file>` | `export-docker` |
 | Kubernetes Secret | `import-k8s <file>` | `export-k8s --name <name>` |
 | Rails credentials | `import-rails` | `export-rails` |
 
-> `export-docker`, `export-k8s` and `export-rails` print **real values**. Only `export-env` hides them by default.
+Imported secrets can't be used until you say what for, with `vaulty allow`.
+
+Exports print real values only with `--reveal`. Files written with `--out` are readable only by you.
 
 `vaulty backend list`, `backend secrets <backend>` and `backend pull <backend> <secret>` copy secrets from AWS Secrets Manager, GCP Secret Manager, HashiCorp Vault or 1Password into the local vault. Define each one under `[backends.<name>]` in `vaulty.toml`.
 
@@ -166,7 +191,9 @@ After `vaulty team remove <key>`, rotate every secret that person could read. Th
 |---------|------|
 | `init` | Creates a vault (`--local` for a project vault in `.vaulty/`) |
 | `set`, `rotate`, `remove`, `list` | Manage secrets |
+| `allow <NAME>` | Changes what a secret may be used for (`--domains`, `--commands`) |
 | `start`, `stop` | Run the daemon (`--foreground` to stay attached) |
+| `reload` | Applies hand edits of `vaulty.toml` to the daemon |
 | `proxy <METHOD> <URL>` | Makes a request (`--secret`, `--header`, `--body`) |
 | `exec -- <command>` | Runs a command (`--secret`, repeatable) |
 | `mcp init`, `mcp start` | Set up or run the MCP server |

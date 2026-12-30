@@ -7,7 +7,7 @@ Pre-built policy configurations for common APIs and services. Each template cont
 1. Find the template for your service below
 2. Open the `.toml` file and copy the `[secrets.X]` block
 3. Paste it into your project's `vaulty.toml` (or `~/.config/vaulty/vaulty.toml`)
-4. Store the secret value: `vaulty set SECRET_NAME`
+4. Store the secret value: `vaulty set SECRET_NAME`. This also applies the block if the daemon is running
 
 That's it. The policy block defines *where* the secret can be used and *how* it gets injected. The secret value itself lives in your encrypted vault, never in the config file.
 
