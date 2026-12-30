@@ -1,0 +1,3 @@
+# Built by `make build` or `go build ./cmd/vaulty`
+/vaulty
+/vaulty.exe
