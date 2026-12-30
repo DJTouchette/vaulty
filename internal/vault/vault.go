@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+
+	"github.com/djtouchette/vaulty/internal/fsutil"
 )
 
 type vaultData struct {
@@ -53,7 +56,7 @@ func Create(path, passphrase string) error {
 		return err
 	}
 
-	if err := os.WriteFile(path, ciphertext, 0600); err != nil {
+	if err := fsutil.WriteSecretFile(path, ciphertext); err != nil {
 		return fmt.Errorf("writing vault file: %w", err)
 	}
 
@@ -136,7 +139,7 @@ func (v *Vault) Save(path, passphrase string) error {
 		return err
 	}
 
-	if err := os.WriteFile(path, ciphertext, 0600); err != nil {
+	if err := fsutil.WriteSecretFile(path, ciphertext); err != nil {
 		return fmt.Errorf("writing vault file: %w", err)
 	}
 
@@ -171,13 +174,38 @@ func (v *Vault) Remove(name string) {
 	}
 }
 
-// List returns all secret names.
+// List returns all secret names in order.
 func (v *Vault) List() []string {
 	names := make([]string, 0, len(v.secrets))
 	for name := range v.secrets {
 		names = append(names, name)
 	}
+	sort.Strings(names)
 	return names
+}
+
+// Values returns a copy of every secret, for building a redactor.
+func (v *Vault) Values() map[string]string {
+	out := make(map[string]string, len(v.secrets))
+	for name, val := range v.secrets {
+		out[name] = string(val)
+	}
+	return out
+}
+
+// ReplaceWith takes over the contents of other, zeroing what v held.
+func (v *Vault) ReplaceWith(other *Vault) {
+	v.Zero()
+	v.secrets, other.secrets = other.secrets, map[string][]byte{}
+}
+
+// AbsPath expands ~ and makes a vault path absolute.
+func AbsPath(path string) string {
+	path = expandPath(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
 }
 
 // Zero securely zeroes all secret values in memory.

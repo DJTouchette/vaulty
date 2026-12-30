@@ -10,6 +10,10 @@ http_port = 19876                      # localhost HTTP port (0 to disable)
 
 # Each [secrets.<NAME>] section defines the access policy for a secret.
 # The secret value itself is stored in the encrypted vault, not here.
+#
+# A secret with only allowed_domains can't be used by commands, and one with only
+# allowed_commands can't be used in requests. A secret with no section here can't
+# be used at all. After editing this file, run: vaulty reload
 
 # Bearer token injection (most common for REST APIs)
 [secrets.STRIPE_SECRET_KEY]
@@ -28,6 +32,7 @@ header_name = "X-API-Key"             # header name to use
 
 # Environment variable injection (for CLI tools)
 [secrets.DATABASE_URL]
+# These run without a shell. "prisma" also covers "npx prisma".
 allowed_commands = ["psql", "prisma", "drizzle-kit", "pg_dump"]
 inject_as = "env"                      # injected as env var in child process
 
@@ -35,7 +40,7 @@ inject_as = "env"                      # injected as env var in child process
 [secrets.AWS_SECRET_ACCESS_KEY]
 allowed_commands = ["aws", "cdk", "sst"]
 inject_as = "env"
-also_inject = ["AWS_ACCESS_KEY_ID"]    # these get injected alongside
+also_inject = ["AWS_ACCESS_KEY_ID"]    # these get injected alongside, under the same limits
 
 # Query parameter injection
 # [secrets.MAPS_API_KEY]
@@ -47,6 +52,6 @@ also_inject = ["AWS_ACCESS_KEY_ID"]    # these get injected alongside
 # allowed_domains = ["registry.example.com"]
 # inject_as = "basic"                  # sets Authorization: Basic <base64(secret)>
 
-# Wildcard policy (no domain/command restrictions) — use for dev only
+# No limits: any command, and any https host — use for dev only
 # [secrets.DEV_TOKEN]
 # inject_as = "bearer"

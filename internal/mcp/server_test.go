@@ -151,8 +151,8 @@ func TestMCPToolsList(t *testing.T) {
 		t.Fatal("tools is not an array")
 	}
 
-	if len(tools) != 8 {
-		t.Errorf("expected 8 tools, got %d", len(tools))
+	if len(tools) != 6 {
+		t.Errorf("expected 6 tools, got %d", len(tools))
 	}
 
 	// Check tool names
@@ -163,7 +163,6 @@ func TestMCPToolsList(t *testing.T) {
 	}
 	expected := []string{
 		"vaulty_request", "vaulty_exec", "vaulty_list",
-		"vaulty_approve", "vaulty_pending",
 		"vaulty_list_services", "vaulty_check_access", "vaulty_secret_metadata",
 	}
 	for _, name := range expected {
@@ -285,124 +284,6 @@ func TestMCPToolCallDenied(t *testing.T) {
 	}
 }
 
-// T-150: Approval workflow tests
-
-func TestApprovalWorkflow(t *testing.T) {
-	env := setupTestEnv(t)
-
-	// Default: auto_approve is false, so request should return approval prompt
-	input := `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"vaulty_request","arguments":{"method":"GET","url":"https://api.example.com/data","secret_name":"TEST_KEY"}}}` + "\n"
-	responses := runServer(t, env, input)
-
-	if len(responses) != 1 {
-		t.Fatalf("expected 1 response, got %d", len(responses))
-	}
-
-	result := responses[0].Result.(map[string]any)
-	content := result["content"].([]any)
-	text := content[0].(map[string]any)["text"].(string)
-
-	if !strings.Contains(text, "Approval required") {
-		t.Fatalf("expected approval prompt, got %q", text)
-	}
-	if !strings.Contains(text, "approval-1") {
-		t.Fatalf("expected approval ID, got %q", text)
-	}
-}
-
-func TestApprovalApproveAndDeny(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("exec tests use Unix shell syntax")
-	}
-	env := setupTestEnv(t)
-
-	// Create a pending exec approval
-	env.handler.approvals.Create("TEST_KEY", "echo hello", "exec",
-		json.RawMessage(`{"command":"echo hello","secrets":["TEST_KEY"]}`))
-
-	// Deny it
-	denyInput := `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-1","decision":"deny"}}}` + "\n"
-	responses := runServer(t, env, denyInput)
-	if len(responses) != 1 {
-		t.Fatalf("expected 1 response, got %d", len(responses))
-	}
-
-	result := responses[0].Result.(map[string]any)
-	content := result["content"].([]any)
-	text := content[0].(map[string]any)["text"].(string)
-	if !strings.Contains(text, "Denied") {
-		t.Errorf("expected denial message, got %q", text)
-	}
-
-	// Create another and approve it
-	env.handler.approvals.Create("TEST_KEY", "echo hello", "exec",
-		json.RawMessage(`{"command":"echo hello","secrets":["TEST_KEY"]}`))
-
-	approveInput := `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-2","decision":"approve"}}}` + "\n"
-	responses = runServer(t, env, approveInput)
-	if len(responses) != 1 {
-		t.Fatalf("expected 1 response, got %d", len(responses))
-	}
-
-	result = responses[0].Result.(map[string]any)
-	if isErr, ok := result["isError"]; ok && isErr.(bool) {
-		content = result["content"].([]any)
-		text = content[0].(map[string]any)["text"].(string)
-		t.Fatalf("unexpected error on approve: %s", text)
-	}
-
-	content = result["content"].([]any)
-	text = content[0].(map[string]any)["text"].(string)
-	// Should contain exec output (redacted)
-	if !strings.Contains(text, "exit code") {
-		t.Errorf("expected exec output after approval, got %q", text)
-	}
-}
-
-func TestApprovalExpired(t *testing.T) {
-	env := setupTestEnv(t)
-
-	// Create a pending approval with 0 timeout (already expired)
-	pa := env.handler.approvals.Create("TEST_KEY", "test", "proxy",
-		json.RawMessage(`{}`))
-	pa.ExpiresAt = pa.CreatedAt // already expired
-
-	approveInput := `{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-1","decision":"approve"}}}` + "\n"
-	responses := runServer(t, env, approveInput)
-
-	result := responses[0].Result.(map[string]any)
-	if isErr, ok := result["isError"]; !ok || !isErr.(bool) {
-		t.Error("expected error for expired approval")
-	}
-}
-
-func TestApprovalListPending(t *testing.T) {
-	env := setupTestEnv(t)
-
-	// No pending
-	input := `{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"vaulty_pending","arguments":{}}}` + "\n"
-	responses := runServer(t, env, input)
-	result := responses[0].Result.(map[string]any)
-	content := result["content"].([]any)
-	text := content[0].(map[string]any)["text"].(string)
-	if !strings.Contains(text, "No pending") {
-		t.Errorf("expected no pending message, got %q", text)
-	}
-
-	// Create a pending approval
-	env.handler.approvals.Create("TEST_KEY", "https://api.example.com", "proxy",
-		json.RawMessage(`{}`))
-
-	input = `{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"vaulty_pending","arguments":{}}}` + "\n"
-	responses = runServer(t, env, input)
-	result = responses[0].Result.(map[string]any)
-	content = result["content"].([]any)
-	text = content[0].(map[string]any)["text"].(string)
-	if !strings.Contains(text, "approval-1") {
-		t.Errorf("expected pending approval in list, got %q", text)
-	}
-}
-
 func TestAutoApproveSkipsWorkflow(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("exec tests use Unix shell syntax")
@@ -430,7 +311,7 @@ func TestAutoApproveSkipsWorkflow(t *testing.T) {
 
 	content := result["content"].([]any)
 	text := content[0].(map[string]any)["text"].(string)
-	if strings.Contains(text, "Approval required") {
+	if strings.Contains(text, "approval") {
 		t.Error("auto_approve should skip approval workflow")
 	}
 	if !strings.Contains(text, "exit code") {

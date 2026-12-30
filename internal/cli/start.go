@@ -1,12 +1,16 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
+	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/djtouchette/vaulty/internal/daemon"
 	"github.com/djtouchette/vaulty/internal/policy"
@@ -14,26 +18,34 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// startTimeout covers unlocking several vaults on a slow machine.
+const startTimeout = 30 * time.Second
+
 func newStartCmd() *cobra.Command {
-	var foreground bool
+	var foreground, passphraseStdin bool
 	var extraVaults string
 
 	cmd := &cobra.Command{
 		Use:   "start",
 		Short: "Start the Vaulty daemon",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// Check if already running
-			pidPath := daemon.PIDFilePath()
-			if data, err := os.ReadFile(pidPath); err == nil {
-				pid, _ := strconv.Atoi(string(data))
-				if pid > 0 && daemon.IsProcessAlive(pid) {
-					return fmt.Errorf("daemon already running (pid %d)", pid)
-				}
+			if st, running := daemon.Running(); running {
+				return fmt.Errorf("daemon already running (pid %d)", st.PID)
 			}
 
 			cfg, err := policy.LoadOrDefault("")
 			if err != nil {
 				return err
+			}
+
+			if passphraseStdin {
+				line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+				if err != nil {
+					return fmt.Errorf("reading passphrase: %w", err)
+				}
+				startPassphrase = strings.TrimSuffix(line, "\n")
+				noPrompt = true
 			}
 
 			vaultPath := resolveVaultPath(cfg.Vault.Path)
@@ -42,98 +54,114 @@ func newStartCmd() *cobra.Command {
 				return err
 			}
 
-			if foreground {
-				vaults := map[string]*vault.Vault{"": h.Vault}
+			if !foreground {
+				h.Vault.Zero() // Don't keep secrets in this process
+				return startBackground(cmd, h.Passphrase, extraVaults)
+			}
 
-				// Load additional named vaults
-				if extraVaults != "" {
-					for _, name := range splitTrimVaults(extraVaults) {
-						namedPath := vault.ResolveVaultPath(name, cfg.Vault.Path)
-						nh, err := openVault(namedPath)
-						if err != nil {
-							return fmt.Errorf("opening vault %q: %w", name, err)
-						}
-						vaults[name] = nh.Vault
-					}
+			vaults := map[string]*vault.Vault{"": h.Vault}
+			sources := map[string]daemon.Source{"": h.source()}
+			for _, name := range splitTrim(extraVaults) {
+				if name == vaultName {
+					continue // already loaded as the default
 				}
-
-				d, err := daemon.New(vaults, cfg)
+				nh, err := openVault(vault.ResolveVaultPath(name, cfg.Vault.Path))
 				if err != nil {
-					return err
+					return fmt.Errorf("opening vault %q: %w", name, err)
 				}
-
-				fmt.Printf("Vaulty daemon started (pid %d)\n", os.Getpid())
-				if cfg.Vault.Socket != "" {
-					fmt.Printf("Listening on %s\n", cfg.Vault.Socket)
-				}
-				if cfg.Vault.HTTPPort > 0 {
-					fmt.Printf("Listening on http://127.0.0.1:%d\n", cfg.Vault.HTTPPort)
-				}
-
-				return d.Run(context.Background())
+				vaults[name] = nh.Vault
+				sources[name] = nh.source()
 			}
 
-			// Background: re-exec ourselves with --foreground
-			h.Vault.Zero() // Don't keep secrets in this process
-
-			exe, err := os.Executable()
+			d, err := daemon.New(vaults, cfg)
 			if err != nil {
-				return fmt.Errorf("finding executable: %w", err)
+				return err
 			}
-
-			childArgs := []string{"start", "--foreground"}
-			childEnv := os.Environ()
-
-			// Pass credentials to the child process
-			if identityFile != "" {
-				childArgs = append(childArgs, "--identity", identityFile)
-			} else if h.Passphrase != "" {
-				childEnv = append(childEnv, fmt.Sprintf("VAULTY_PASSPHRASE=%s", h.Passphrase))
+			d.SetDefaultName(vaultName)
+			for name, src := range sources {
+				d.SetSource(name, src)
 			}
-
-			// Pass vault flags to the child process
-			if vaultName != "" {
-				childArgs = append(childArgs, "--vault", vaultName)
-			}
-			if extraVaults != "" {
-				childArgs = append(childArgs, "--vaults", extraVaults)
-			}
-
-			child := exec.Command(exe, childArgs...)
-			child.Stdin = nil
-			child.Stdout = nil
-			child.Stderr = nil
-			child.Env = childEnv
-			child.SysProcAttr = nil
-
-			if err := child.Start(); err != nil {
-				return fmt.Errorf("starting daemon: %w", err)
-			}
-
-			fmt.Printf("Vaulty daemon started (pid %d)\n", child.Process.Pid)
-			if cfg.Vault.Socket != "" {
-				fmt.Printf("Listening on %s\n", cfg.Vault.Socket)
-			}
-			if cfg.Vault.HTTPPort > 0 {
-				fmt.Printf("Listening on http://127.0.0.1:%d\n", cfg.Vault.HTTPPort)
-			}
-			return nil
+			fmt.Printf("Vaulty daemon started (pid %d)\n", os.Getpid())
+			return d.Run(context.Background())
 		},
 	}
 
 	cmd.Flags().BoolVar(&foreground, "foreground", false, "run in foreground (don't daemonize)")
 	cmd.Flags().StringVar(&extraVaults, "vaults", "", "additional named vaults to load (comma-separated)")
+	cmd.Flags().BoolVar(&passphraseStdin, "passphrase-stdin", false, "read the passphrase from the first line of stdin")
 	return cmd
 }
 
-func splitTrimVaults(s string) []string {
-	parts := strings.Split(s, ",")
-	var result []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			result = append(result, p)
+// startBackground runs this command again as a detached daemon and waits until
+// it answers.
+func startBackground(cmd *cobra.Command, passphrase, extraVaults string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("finding executable: %w", err)
+	}
+
+	// Vaulty can be a subcommand of another program, such as 'rivet vaulty'.
+	args := append(strings.Fields(cmd.CommandPath())[1:], "--foreground")
+	if identityFile != "" {
+		args = append(args, "--identity", identityFile)
+	}
+	if vaultName != "" {
+		args = append(args, "--vault", vaultName)
+	}
+	if extraVaults != "" {
+		args = append(args, "--vaults", extraVaults)
+	}
+
+	child := exec.Command(exe, args...)
+	// The passphrase goes through a pipe. In the environment, every process of
+	// this user could read it for as long as the daemon runs.
+	child.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "VAULTY_PASSPHRASE=") })
+	if passphrase != "" {
+		child.Args = append(child.Args, "--passphrase-stdin")
+		child.Stdin = strings.NewReader(passphrase + "\n")
+	}
+	detach(child)
+
+	logPath := daemon.LogPath()
+	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
+		return fmt.Errorf("creating config directory: %w", err)
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("opening daemon log: %w", err)
+	}
+	defer logFile.Close()
+	child.Stdout, child.Stderr = logFile, logFile
+
+	if err := child.Start(); err != nil {
+		return fmt.Errorf("starting daemon: %w", err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		child.Wait()
+		close(exited)
+	}()
+
+	timeout := time.After(startTimeout)
+	for {
+		if st, running := daemon.Running(); running && st.PID == child.Process.Pid {
+			fmt.Printf("Vaulty daemon started (pid %d)\n", st.PID)
+			if st.Socket != "" {
+				fmt.Printf("Listening on %s\n", st.Socket)
+			}
+			if st.Port > 0 {
+				fmt.Printf("Listening on http://127.0.0.1:%d\n", st.Port)
+			}
+			return nil
+		}
+		select {
+		case <-exited:
+			output, _ := os.ReadFile(logPath)
+			return fmt.Errorf("the daemon did not start:\n%s", strings.TrimSpace(string(output)))
+		case <-timeout:
+			child.Process.Kill()
+			return errors.New("the daemon did not start in time; see " + logPath)
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return result
 }

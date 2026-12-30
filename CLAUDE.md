@@ -6,7 +6,7 @@ A local-only CLI daemon that acts as a secrets proxy for AI coding agents, so ag
 
 ```bash
 go build ./cmd/vaulty          # build the binary
-go test ./... -count=1         # run all tests
+go test ./... -count=1         # run all tests (cmd/vaulty runs the real CLI and daemon)
 go test ./internal/vault/...   # run tests for a specific package
 go vet ./...                   # static analysis
 ```
@@ -25,23 +25,30 @@ Single binary, no Docker, no runtime dependencies. The binary entrypoint is `cmd
 
 ```
 cmd/vaulty/main.go         CLI entrypoint
-internal/cli/               cobra command implementations (init, set, list, remove, rotate, start, stop, proxy, exec, mcp, keychain, team)
+internal/cli/               cobra command implementations (init, set, allow, list, remove, rotate, start, stop, reload, proxy, exec, mcp, keychain, team)
 internal/daemon/             daemon lifecycle, socket/HTTP listeners, request router, client
 internal/vault/              age encryption, vault CRUD, in-memory store with zeroing, keyring, team recipients
 internal/policy/             TOML config parsing, domain/command policy validation
 internal/proxy/              HTTP proxy, secret injection (bearer/basic/header/query), redaction engine
 internal/executor/           child process execution with env injection + redacted output
 internal/mcp/                MCP server (stdio JSON-RPC), tool definitions, request handlers
+internal/fsutil/             atomic file writes
 internal/audit/              append-only JSONL audit logger
 ```
 
 ### Key design decisions
 
 - Secrets are stored as `[]byte` and explicitly zeroed on shutdown — never left dangling in memory.
-- The redaction engine catches raw, base64-encoded, and URL-encoded secret values in all output streams.
-- Policy enforcement happens before every action: domain allowlists for HTTP proxy, command allowlists for exec.
-- The daemon serves requests over both Unix socket (primary) and localhost HTTP (fallback). Both use the same JSON request/response protocol defined in `internal/daemon/protocol.go`.
-- The MCP server uses stdio transport (JSON-RPC over stdin/stdout) for direct integration with Claude Code, Cursor, etc.
+- The redaction engine catches raw, base64, hex, URL-encoded and JSON-escaped secret values in all output streams. Error text that can hold a URL or command is redacted too.
+- Policy enforcement happens before every action: domain allowlists for HTTP proxy, command allowlists for exec. A secret with only one kind of list can't be used the other way, and a secret with no entry can't be used at all (`internal/policy`).
+- A secret with `allowed_commands` never reaches a shell: `PlanCommand` splits the line into arguments and refuses anything that needs one. Don't add shell features there.
+- The policy file can be edited by the agent. The daemon rereads it only for a `reload` that proves the caller can open the vault (`internal/daemon/reload.go`), and then only for the secrets named. The MCP server drops `auto_approve` for a secret whose policy got wider.
+- The PID file and socket can be faked by the agent. Never send the daemon a passphrase or key.
+- Commands that change the vault or policy are wrapped in `oneAtATime`, a lock across processes.
+- `internal/fsutil` replaces files atomically. Use it for the vault, config, recipients and any file holding secret values.
+- Child processes never inherit `VAULTY_PASSPHRASE` or `VAULTY_IDENTITY`.
+- The daemon serves requests over both Unix socket (primary) and localhost HTTP (fallback). The HTTP port needs the token in `~/.config/vaulty/daemon.token` and refuses requests with an `Origin`. Both use the same JSON request/response protocol defined in `internal/daemon/protocol.go`.
+- The MCP server uses stdio transport (JSON-RPC over stdin/stdout) for direct integration with Claude Code, Cursor, etc. It asks the user to approve each use through `elicitation/create`; the agent must never be able to answer.
 
 ## Config
 

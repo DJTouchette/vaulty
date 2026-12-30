@@ -9,8 +9,8 @@ import (
 
 // MockBackend implements SecretBackend for testing.
 type MockBackend struct {
-	name    string
-	secrets map[string]string
+	name     string
+	secrets  map[string]string
 	getCalls int
 }
 

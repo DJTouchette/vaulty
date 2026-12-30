@@ -47,7 +47,10 @@ vaulty export-env --reveal --out .env
 ### 6. Run the app with secrets injected
 
 ```bash
-vaulty exec -- node app.js
+vaulty allow API_KEY --commands node
+vaulty allow DB_URL --commands node
+vaulty start
+vaulty exec --secret API_KEY --secret DB_URL -- node app.js
 ```
 
 Vaulty injects secrets as environment variables without writing them to disk.

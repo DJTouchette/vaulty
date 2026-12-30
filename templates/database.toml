@@ -15,8 +15,9 @@
 #   - "mysql"         MySQL CLI client
 #   - "mongosh"       MongoDB shell
 #   - "sqlite3"       SQLite CLI
-#   - "npx"           for running prisma/drizzle via npx
-#   - "bunx"          for running prisma/drizzle via bunx
+#
+# "prisma" also covers "npx prisma" and "pnpm exec prisma". Don't add "npx" itself: that
+# would let any package use the secret.
 
 [secrets.DATABASE_URL]
 allowed_commands = ["psql", "prisma", "drizzle-kit", "pg_dump"]

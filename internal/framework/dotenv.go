@@ -123,6 +123,18 @@ func unescapeDoubleQuoted(s string) string {
 	return b.String()
 }
 
+// quoteDotenv quotes a value that would not read back the same without it.
+// Single quotes come first, because some readers expand $ inside double quotes.
+func quoteDotenv(s string) string {
+	if !strings.ContainsAny(s, " \t\r\n#'\"\\$`") {
+		return s
+	}
+	if !strings.ContainsAny(s, "'\r\n") {
+		return "'" + s + "'"
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(s) + `"`
+}
+
 // WriteDotenv writes secrets in .env format to the writer.
 // Keys are sorted alphabetically. If reveal is false, values are masked as "****".
 func WriteDotenv(w io.Writer, secrets map[string]string, reveal bool) error {
@@ -135,7 +147,7 @@ func WriteDotenv(w io.Writer, secrets map[string]string, reveal bool) error {
 	for _, k := range keys {
 		val := "****"
 		if reveal {
-			val = secrets[k]
+			val = quoteDotenv(secrets[k])
 		}
 		if _, err := fmt.Fprintf(w, "%s=%s\n", k, val); err != nil {
 			return fmt.Errorf("writing .env: %w", err)

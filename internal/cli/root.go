@@ -22,30 +22,47 @@ func NewRootCmd(version string) *cobra.Command {
 	cmd.PersistentFlags().StringVarP(&vaultName, "vault", "V", "", "named vault to use (stored in vaults/<name>.age)")
 
 	cmd.AddCommand(
-		newInitCmd(),
-		newSetCmd(),
+		oneAtATime(newInitCmd()),
+		oneAtATime(newSetCmd()),
+		oneAtATime(newAllowCmd()),
 		newListCmd(),
-		newRemoveCmd(),
-		newRotateCmd(),
+		oneAtATime(newRemoveCmd()),
+		oneAtATime(newRotateCmd()),
 		newStartCmd(),
 		newStopCmd(),
+		newReloadCmd(),
 		newProxyCmd(),
 		newExecCmd(),
 		newMCPCmd(),
 		newKeychainCmd(),
-		newTeamCmd(),
+		oneAtATime(newTeamCmd()),
 		newExportCmd(),
-		newImportCmd(),
+		oneAtATime(newImportCmd()),
 		newBackendCmd(),
-		newImportEnvCmd(),
+		oneAtATime(newImportEnvCmd()),
 		newExportEnvCmd(),
-		newImportRailsCmd(),
+		oneAtATime(newImportRailsCmd()),
 		newExportRailsCmd(),
-		newImportDockerCmd(),
+		oneAtATime(newImportDockerCmd()),
 		newExportDockerCmd(),
-		newImportK8sCmd(),
+		oneAtATime(newImportK8sCmd()),
 		newExportK8sCmd(),
 	)
 
+	quietRuntimeErrors(cmd)
 	return cmd
+}
+
+// quietRuntimeErrors prints a command's usage only when it was called wrongly,
+// not when it was called correctly and failed.
+func quietRuntimeErrors(cmd *cobra.Command) {
+	if run := cmd.RunE; run != nil {
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			c.SilenceUsage = true
+			return run(c, args)
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		quietRuntimeErrors(sub)
+	}
 }

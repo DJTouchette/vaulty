@@ -13,10 +13,10 @@ func TestValidateDomain(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		secret    string
-		url       string
-		wantErr   bool
+		name    string
+		secret  string
+		url     string
+		wantErr bool
 	}{
 		{"allowed domain", "STRIPE_KEY", "https://api.stripe.com/v1/charges", false},
 		{"denied domain", "STRIPE_KEY", "https://evil.com/exfiltrate", true},

@@ -1,13 +1,15 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
+	"github.com/djtouchette/vaulty/internal/fsutil"
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/djtouchette/vaulty/internal/vault"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 func newExportCmd() *cobra.Command {
@@ -44,7 +46,7 @@ func newExportCmd() *cobra.Command {
 				return err
 			}
 
-			if err := os.WriteFile(outFile, data, 0600); err != nil {
+			if err := fsutil.WriteSecretFile(outFile, data); err != nil {
 				return fmt.Errorf("writing export file: %w", err)
 			}
 
@@ -86,10 +88,9 @@ func newImportCmd() *cobra.Command {
 			var importPass string
 			if importIdentity == "" {
 				// We need a passphrase for the import file. Prompt specifically.
-				fmt.Print("Import file passphrase: ")
-				importPass, err = readPassword()
+				importPass, err = promptSecret("Import file passphrase: ")
 				if err != nil {
-					return err
+					return fmt.Errorf("reading passphrase: %w", err)
 				}
 			}
 
@@ -125,11 +126,13 @@ func newImportCmd() *cobra.Command {
 
 			count := vault.MergeVaults(h.Vault, srcVault, overwrite)
 
-			if err := h.Vault.Save(vaultPath, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
 
+			h.syncDaemon(cfg)
 			fmt.Printf("Imported %d secret(s) into vault.\n", count)
+			noteMissingPolicies(cfg, h.Vault.List())
 			return nil
 		},
 	}
@@ -139,11 +142,23 @@ func newImportCmd() *cobra.Command {
 	return cmd
 }
 
-func readPassword() (string, error) {
-	raw, err := term.ReadPassword(0)
-	fmt.Println()
-	if err != nil {
-		return "", fmt.Errorf("reading passphrase: %w", err)
+// noteMissingPolicies tells the user which secrets cannot be used yet.
+func noteMissingPolicies(cfg *policy.Config, names []string) {
+	var missing []string
+	for _, name := range names {
+		if !cfg.HasPolicy(name) {
+			missing = append(missing, name)
+		}
 	}
-	return string(raw), nil
+	if len(missing) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "\nNothing can use these until you say what for: %s\n", strings.Join(missing, ", "))
+	fmt.Fprintf(os.Stderr, "For example: vaulty allow %s --domains <host>, or --commands <program>\n", missing[0])
 }
+
+const revealUsage = "print real values to the terminal"
+
+// errNeedsReveal keeps real values out of a terminal, or an agent's transcript,
+// unless they were asked for.
+var errNeedsReveal = errors.New("this prints real secret values: pass --reveal, or --out to write them to a file only you can read")

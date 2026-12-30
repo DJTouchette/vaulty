@@ -55,7 +55,7 @@ RAILS_MASTER_KEY=abc123... vaulty import-rails
 ### 4. Export back to Rails YAML format
 
 ```bash
-vaulty export-rails
+vaulty export-rails --reveal
 ```
 
 Output:
