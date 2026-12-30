@@ -1,278 +1,197 @@
 # Vaulty
 
-A local-only CLI daemon that acts as a secrets proxy for AI coding agents, so agents can make authenticated API calls without ever seeing raw credentials.
+Vaulty lets an AI coding agent use your API keys without being handed them.
 
-**The problem:** AI coding agents (Claude Code, Cursor, Windsurf) need API keys to call external services. Today, developers put secrets in env vars, `.env` files, or MCP configs — all readable by the agent. A prompt injection or malicious tool can exfiltrate them.
+You store secrets in an encrypted vault on your machine. The agent asks Vaulty to make an HTTP request or run a command with a secret, by name. Vaulty checks the policy you set, adds the secret, and removes its value from the output before the agent sees it.
 
-**Vaulty's approach:** Agents get capabilities, not credentials. Vaulty holds secrets in memory, proxies authenticated requests, and redacts any secret values from output. The agent never sees the raw key.
+Everything runs locally, with no account or telemetry. Vaulty works on its own, as an MCP server, or inside [Rivet](https://github.com/djtouchette/rivet) as the `vaulty.*` tools.
 
-## Quick Start
+**Read [what Vaulty does and doesn't protect against](#security) before relying on it.** It keeps secrets out of prompts, logs and config files. It is not a sandbox for a hostile agent.
+
+## Install
 
 ```bash
-# Install
 go install github.com/djtouchette/vaulty/cmd/vaulty@latest
+```
 
-# Create a vault
-vaulty init
+Prebuilt binaries for Linux, macOS and Windows are on the [releases page](https://github.com/djtouchette/vaulty/releases).
 
-# Add a secret with a domain policy
-vaulty set STRIPE_SECRET_KEY --domains "api.stripe.com"
+## Quick start
 
-# Add a secret with a command policy
-vaulty set DATABASE_URL --commands "psql,prisma,drizzle-kit"
+```bash
+vaulty init                                    # create the vault, choose a passphrase
 
-# Start the daemon
-vaulty start
+# Set a limit for both kinds of use. See "Policies" below.
+vaulty set STRIPE_SECRET_KEY --domains api.stripe.com --commands stripe
+vaulty set DATABASE_URL --commands psql,prisma
 
-# Make an authenticated API call (agent never sees the key)
-vaulty proxy POST https://api.stripe.com/v1/charges \
-  --secret STRIPE_SECRET_KEY \
-  --header "Content-Type: application/x-www-form-urlencoded" \
-  --body "amount=2000&currency=usd"
+vaulty start                                   # unlock the vault in a background daemon
 
-# Run a command with secrets in env (output is redacted)
+vaulty proxy GET https://api.stripe.com/v1/charges --secret STRIPE_SECRET_KEY
 vaulty exec --secret DATABASE_URL -- npx prisma migrate deploy
 
-# List secrets (names and policies only, never values)
-vaulty list
-
-# Stop the daemon
-vaulty stop
+vaulty list                                    # names and policies, never values
+vaulty stop                                    # lock it again
 ```
 
-## MCP Server (Claude Code / Cursor)
+`vaulty set` asks for the value, so it stays out of your shell history. Running `set` on an existing secret replaces its policy as well; use `vaulty rotate` to change only the value.
 
-Vaulty runs as an MCP server for direct integration with AI agents. Claude Code / Cursor spawns the process automatically — you don't need to run the server yourself.
+- `proxy` and `exec` need the daemon to be running.
+- The daemon reads the vault and config when it starts. Restart it after `set`, `rotate` or `remove`.
+- `exec` runs in the directory where you started the daemon, not your current one.
+- The daemon locks itself after `idle_timeout` (8 hours by default).
 
-### Quick setup
+### Passphrase
+
+Vaulty looks for a way to unlock the vault in this order: an age identity file (`--identity` or `VAULTY_IDENTITY`), the OS keychain, `VAULTY_PASSPHRASE`, then a prompt.
+
+`vaulty keychain save` stores the passphrase in your keychain. You need the keychain or `VAULTY_PASSPHRASE` for anything without a terminal, including the MCP server and piping a value into `vaulty set`.
+
+## Using it from an agent
+
+### With Rivet
+
+Rivet has Vaulty built in. Once a vault exists, its `vaulty.*` tools appear automatically, and `rivet vaulty <command>` runs any command from this README.
+
+### As an MCP server
 
 ```bash
-# In your project directory:
-vaulty mcp init
-
-# Or target a specific project:
-vaulty mcp init --dir ~/work/my-project
+vaulty mcp init        # adds Vaulty to .mcp.json in this directory
 ```
 
-This writes a `.mcp.json` file that Claude Code and Cursor discover automatically.
+Your MCP client starts the server itself. It reads the vault directly, so it doesn't need the daemon.
 
-### Manual setup
+| Tool | Does |
+|------|------|
+| `vaulty_request` | Makes an HTTP request with a secret |
+| `vaulty_exec` | Runs a shell command with secrets as environment variables |
+| `vaulty_list`, `vaulty_secret_metadata`, `vaulty_list_services` | Show names and policies, never values |
+| `vaulty_check_access` | Lists the secrets allowed for a URL |
+| `vaulty_approve`, `vaulty_pending` | Confirm or list uses that are waiting |
 
-Add to your project's `.mcp.json`:
+Unless a secret has `auto_approve = true`, each use has to be confirmed with `vaulty_approve` within 5 minutes. **The agent can make that call itself.** To put a person in the loop, have your MCP client ask before it runs `vaulty_approve`.
 
-```json
-{
-  "mcpServers": {
-    "vaulty": {
-      "command": "vaulty",
-      "args": ["mcp", "start"]
-    }
-  }
-}
-```
+## Policies
 
-If your passphrase is saved in the OS keychain (`vaulty keychain save`), no env vars are needed. Otherwise, add `VAULTY_PASSPHRASE`:
-
-```json
-{
-  "mcpServers": {
-    "vaulty": {
-      "command": "vaulty",
-      "args": ["mcp", "start"],
-      "env": {
-        "VAULTY_PASSPHRASE": "your-passphrase"
-      }
-    }
-  }
-}
-```
-
-For team mode, pass the identity file:
-
-```json
-{
-  "mcpServers": {
-    "vaulty": {
-      "command": "vaulty",
-      "args": ["mcp", "start", "-i", "/home/you/age-key.txt"]
-    }
-  }
-}
-```
-
-The agent gets three tools:
-
-| Tool | Description |
-|------|-------------|
-| `vaulty_request` | Make an authenticated HTTP request. Vaulty injects the credential. |
-| `vaulty_exec` | Run a command with secrets as env vars. Output is redacted. |
-| `vaulty_list` | List available secret names and policies (never values). |
-
-## How It Works
-
-```
-┌──────────────────────────────────┐
-│           AI Agent               │
-│  Sees: secret names, policies,   │
-│        redacted output           │
-│  Never sees: raw secret values   │
-└──────────┬───────────────────────┘
-           │
-┌──────────▼───────────────────────┐
-│         Vaulty Daemon            │
-│                                  │
-│  1. Validate policy (domains,    │
-│     commands)                    │
-│  2. Inject secret into request   │
-│  3. Execute & redact output      │
-│  4. Log to audit trail           │
-└──────────────────────────────────┘
-```
-
-- **Policy enforcement** — each secret has a domain allowlist (for HTTP) or command allowlist (for exec). Requests to unauthorized targets are denied.
-- **Secret injection** — supports Bearer token, Basic auth, custom header, query parameter, or environment variable.
-- **Output redaction** — raw, base64-encoded, and URL-encoded secret values are replaced with `[VAULTY:SECRET_NAME]` in all output.
-- **Audit logging** — every request is logged (timestamp, action, target, status) to `~/.config/vaulty/audit.log`. Secret values are never logged.
-
-## Config Reference
-
-Vaulty uses a TOML config file (`vaulty.toml`) that stores policies but never secret values. Safe to commit.
-
-Searched in: `./vaulty.toml`, `./.vaulty/vaulty.toml`, then `~/.config/vaulty/vaulty.toml`.
+Policies live in `vaulty.toml`. It holds no secret values, so it is safe to commit. Vaulty uses the first file it finds in `./`, `./.vaulty/` or `~/.config/vaulty/`. YAML works too.
 
 ```toml
 [vault]
 path = "~/.config/vaulty/vault.age"
 idle_timeout = "8h"
 socket = "/tmp/vaulty.sock"
-http_port = 19876                      # 0 to disable
-notifications = true                   # desktop notifications on policy denials
+http_port = 19876              # localhost only; 0 turns it off
+notifications = true           # desktop notification when a use is denied
 
 [secrets.STRIPE_SECRET_KEY]
-description = "Stripe live API key"    # shown to agents via vaulty_list
+description = "Stripe live key"            # shown to agents
 allowed_domains = ["api.stripe.com"]
-inject_as = "bearer"                   # bearer | basic | header | query | env
+allowed_commands = ["stripe"]
+inject_as = "bearer"
 
 [secrets.DATABASE_URL]
-description = "Postgres connection string for the app database"
 allowed_commands = ["psql", "prisma"]
-inject_as = "env"
 ```
 
-See [`vaulty.example.toml`](vaulty.example.toml) for a full annotated example.
+| Setting | Controls |
+|---------|----------|
+| `allowed_domains` | Hosts `proxy` may send the secret to. Exact match, so list each subdomain |
+| `allowed_commands` | Commands `exec` may give the secret to |
+| `inject_as` | How `proxy` sends it: `bearer` (default), `basic`, `header` (with `header_name`) or `query` (as `key=`) |
+| `auto_approve` | Skips confirmation in the MCP server |
 
-## Team Sharing
+Two things to know:
 
-Share a vault across a team using age identity keys instead of a shared passphrase. Each team member gets their own private key — no one needs to know anyone else's credentials.
+- **An empty list allows everything.** The two lists are separate: a secret with only `allowed_domains` can still be used by *any* `exec` command.
+- **`allowed_commands` is a plain text match**, not a check of which program runs. Allowing `psql` also allows `echo psql; anything-else`. It catches mistakes, not intent.
 
-### Setup (team lead)
+There is an annotated example in [`vaulty.example.toml`](vaulty.example.toml), and ready-made policies for common services in [`templates/`](templates/).
+
+## Security
+
+**What Vaulty does**
+
+- Encrypts the vault with [age](https://age-encryption.org/), using a passphrase or team keys.
+- Keeps secret values out of the agent's context, your MCP config and `.env` files.
+- Replaces values in output with `[VAULTY:NAME]`, including their base64 and URL-encoded forms.
+- Refuses `proxy` requests to hosts that aren't on the secret's list.
+- Logs each use and each denial to `~/.config/vaulty/audit.log`, without values.
+- Clears stored secrets from memory when it stops.
+
+**What it doesn't do**
+
+- **Contain a command.** A program run by `exec` has the real secret and can send it anywhere or write it to a file. Redaction only covers its output, and only the forms above. A reversed or split value gets through.
+- **Tell you from the agent.** Any process running as you can use the running daemon, and any local process can reach its HTTP port. Set `http_port = 0` if you only need the socket.
+- **Hide your exports.** If the agent has a shell and the vault can be unlocked without a prompt, it can run the export commands below.
+
+So use keys with the least access that works, prefer `proxy` to `exec`, and set both lists on every secret.
+
+## Teams
+
+A vault can be encrypted to several people's age keys instead of a shared passphrase:
 
 ```bash
-# Each team member generates an age keypair
-age-keygen -o ~/age-key.txt
-# Outputs: Public key: age1abc...
+age-keygen -o ~/age-key.txt          # each person, once
+vaulty team add age1abc...           # add each public key
+vaulty team list
+vaulty set SOME_KEY --domains api.example.com   # saving re-encrypts for the new list
 
-# Lead adds each member's public key
-vaulty team add age1abc...   # Alice
-vaulty team add age1def...   # Bob
-
-# From this point, the vault is encrypted for all recipients.
-# The vault file, recipients list, and vaulty.toml can all be committed to git.
-# Only each member's private key stays on their machine.
-```
-
-### Usage (team member)
-
-```bash
-# Use --identity (-i) flag to decrypt with your private key
-vaulty list -i ~/age-key.txt
-vaulty start -i ~/age-key.txt --foreground
-
-# Or set the env var so you don't need the flag every time
-export VAULTY_IDENTITY=~/age-key.txt
-vaulty list
+export VAULTY_IDENTITY=~/age-key.txt # each person, to unlock
 vaulty start
 ```
 
-### MCP config (team member)
+**`team add` and `team remove` only change the list.** The vault is re-encrypted for that list the next time you save a secret with `set` or `rotate`. Until then a new member can't open it and a removed one still can. After the first re-encryption, the passphrase no longer works.
 
-```json
-{
-  "mcpServers": {
-    "vaulty": {
-      "command": "vaulty",
-      "args": ["mcp", "start", "-i", "/home/you/age-key.txt"]
-    }
-  }
-}
-```
+Share the vault file, the `.vaulty/recipients` file next to it, and `vaulty.toml`. Keep private keys to yourself.
 
-### Managing recipients
+After `vaulty team remove <key>`, rotate every secret that person could read. That re-encrypts the vault, and they may have kept a copy.
 
-```bash
-vaulty team list              # show all public keys
-vaulty team add age1xyz...    # add a new member
-vaulty team remove age1xyz... # revoke access
-```
+## Moving secrets in and out
 
-When recipients are configured, the vault is encrypted using age X25519 keys. When no recipients exist, it falls back to passphrase-based encryption (the default single-user mode).
+| Format | Import | Export |
+|--------|--------|--------|
+| Encrypted snapshot | `import --from <file>` | `export --out <file>` |
+| `.env` | `import-env <file>` | `export-env` (add `--reveal` for values) |
+| Docker Compose | `import-docker <file>` | `export-docker` |
+| Kubernetes Secret | `import-k8s <file>` | `export-k8s --name <name>` |
+| Rails credentials | `import-rails` | `export-rails` |
 
-## CLI Reference
+> `export-docker`, `export-k8s` and `export-rails` print **real values**. Only `export-env` hides them by default.
 
-| Command | Description |
-|---------|-------------|
-| `vaulty init` | Create a new encrypted vault |
-| `vaulty set <name>` | Add or update a secret |
-| `vaulty list` | List secret names and policies |
-| `vaulty remove <name>` | Remove a secret |
-| `vaulty rotate <name>` | Rotate a secret's value |
-| `vaulty start` | Start the daemon (decrypts vault into memory) |
-| `vaulty stop` | Stop the daemon (zeroes secrets from memory) |
-| `vaulty proxy <METHOD> <URL>` | Make an authenticated HTTP request |
-| `vaulty exec -- <command>` | Run a command with secrets injected |
-| `vaulty mcp start` | Start as an MCP server (stdio) |
-| `vaulty mcp init` | Write `.mcp.json` for Claude Code / Cursor |
-| `vaulty keychain save\|delete\|status` | Manage passphrase in OS keychain |
-| `vaulty team add\|list\|remove` | Manage team recipients |
-| `vaulty backend list\|secrets\|pull` | Manage cloud secret backends |
-| `vaulty export --out <file>` | Export vault as encrypted snapshot |
-| `vaulty import --from <file>` | Import secrets from encrypted snapshot |
-| `vaulty export-env` | Export secrets as `.env` format |
-| `vaulty import-env --from <file>` | Import secrets from a `.env` file |
-| `vaulty export-docker` | Export secrets for Docker/Compose |
-| `vaulty import-docker --from <file>` | Import env vars from `docker-compose.yml` |
-| `vaulty export-k8s` | Export secrets as Kubernetes Secret manifest |
-| `vaulty import-k8s --from <file>` | Import secrets from Kubernetes Secret |
-| `vaulty export-rails` | Export secrets as Rails credentials YAML |
-| `vaulty import-rails` | Import secrets from Rails encrypted credentials |
+`vaulty backend list`, `backend secrets <backend>` and `backend pull <backend> <secret>` copy secrets from AWS Secrets Manager, GCP Secret Manager, HashiCorp Vault or 1Password into the local vault. Define each one under `[backends.<name>]` in `vaulty.toml`.
 
-### Global flags
+## Commands
 
-| Flag | Description |
-|------|-------------|
-| `-i, --identity <file>` | Age private key file for team vault decryption |
-| `-V, --vault <name>` | Named vault to use (stored in `vaults/<name>.age`) |
+| Command | Does |
+|---------|------|
+| `init` | Creates a vault (`--local` for a project vault in `.vaulty/`) |
+| `set`, `rotate`, `remove`, `list` | Manage secrets |
+| `start`, `stop` | Run the daemon (`--foreground` to stay attached) |
+| `proxy <METHOD> <URL>` | Makes a request (`--secret`, `--header`, `--body`) |
+| `exec -- <command>` | Runs a command (`--secret`, repeatable) |
+| `mcp init`, `mcp start` | Set up or run the MCP server |
+| `keychain save`, `delete`, `status` | Manage the stored passphrase |
+| `team`, `backend`, `import*`, `export*` | See above |
 
-## Security Model
+`-V, --vault <name>` picks a named vault, and `-i, --identity <file>` an age key. Every command has `--help`.
 
-- **Zero cloud.** Everything runs on your machine. No accounts, no SaaS, no telemetry.
-- **Zero trust of agents.** Agents get capabilities, not credentials.
-- **Encryption at rest.** Vault file is encrypted with [age](https://age-encryption.org/) (scrypt passphrase).
-- **Encryption in memory.** Secrets stored as `[]byte`, explicitly zeroed on daemon stop.
-- **Policy enforcement.** Every request validated against domain/command allowlists before execution.
-- **Output redaction.** All stdout/stderr/response bodies filtered for secret values (raw, base64, URL-encoded).
+## Integrations
 
-## Install
+- [systemd user service](packaging/systemd/)
+- [VS Code](editors/vscode/), [Neovim](editors/neovim/) and [Waybar](editors/waybar/)
+- [Example projects](examples/)
+
+## Development
 
 ```bash
-# Go
-go install github.com/djtouchette/vaulty/cmd/vaulty@latest
-
-# From source
-git clone https://github.com/djtouchette/vaulty.git
-cd vaulty
 make build
+make test
+make vet
+make lint                       # needs golangci-lint
+./scripts/test-integration.sh   # cloud backends; needs Docker
 ```
+
+This needs Go 1.25+.
 
 ## License
 
