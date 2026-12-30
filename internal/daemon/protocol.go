@@ -14,10 +14,10 @@ type Request struct {
 	WorkDir string            `json:"work_dir,omitempty"`
 	Vault   string            `json:"vault,omitempty"` // named vault to use (empty for default)
 
-	// For reload: which vault changed, and proof that the caller can open it.
-	VaultPath  string `json:"vault_path,omitempty"`
-	Passphrase string `json:"passphrase,omitempty"`
-	Identity   string `json:"identity,omitempty"` // path to an age identity file
+	// For reload, see reload.go. Secrets names the ones whose policy to take.
+	VaultPath string `json:"vault_path,omitempty"`
+	ReloadAll bool   `json:"reload_all,omitempty"`
+	Proof     string `json:"proof,omitempty"`
 }
 
 // Response is the JSON response format from the daemon.
@@ -33,6 +33,8 @@ type Response struct {
 	SecretList []SecretInfo      `json:"secrets,omitempty"`     // for list
 	PID        int               `json:"pid,omitempty"`         // for ping
 	ConfigPath string            `json:"config_path,omitempty"` // policy file in use (for reload)
+	Challenge  []byte            `json:"challenge,omitempty"`   // for reload
+	Changes    []string          `json:"changes,omitempty"`     // policy changes a reload applied
 }
 
 // SecretInfo is a non-sensitive description of a secret.

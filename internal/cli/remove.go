@@ -56,7 +56,7 @@ func newRemoveCmd() *cobra.Command {
 			if err := cfg.Write(); err != nil {
 				return fmt.Errorf("writing config: %w", err)
 			}
-			h.syncDaemon(cfg)
+			h.syncDaemon(cfg, name)
 
 			fmt.Println("Removed.")
 			return nil

@@ -4,9 +4,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"sort"
 	"strings"
+	"unicode/utf16"
 )
 
 // Redactor replaces secret values in output with safe placeholders.
@@ -60,8 +62,8 @@ func addForms(value, name string, add func(find, label string)) {
 	}
 	label := "[VAULTY:" + name + "]"
 	add(value, label)
-	if quoted, err := json.Marshal(value); err == nil {
-		add(string(quoted[1:len(quoted)-1]), label)
+	for _, escaped := range jsonForms(value) {
+		add(escaped, label)
 	}
 
 	// A command can print part of a multi-line value, such as a key file.
@@ -93,6 +95,40 @@ func addForms(value, name string, add func(find, label string)) {
 	hexed := hex.EncodeToString([]byte(value))
 	add(hexed, "[VAULTY:"+name+":hex]")
 	add(strings.ToUpper(hexed), "[VAULTY:"+name+":hex]")
+}
+
+// jsonForms returns the ways common JSON writers escape a string. They differ on
+// slashes (PHP), on <, > and & (Go) and on characters outside ASCII (Python).
+func jsonForms(value string) []string {
+	var forms []string
+	for variant := range 8 {
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(variant&1 != 0)
+		if enc.Encode(value) != nil {
+			return forms
+		}
+		s := b.String()
+		s = s[1 : len(s)-2] // the quotes, and the newline Encode adds
+		if variant&2 != 0 {
+			s = strings.ReplaceAll(s, "/", `\/`)
+		}
+		if variant&4 != 0 {
+			var ascii strings.Builder
+			for _, r := range s {
+				if r < 0x80 {
+					ascii.WriteRune(r)
+					continue
+				}
+				for _, u := range utf16.Encode([]rune{r}) {
+					fmt.Fprintf(&ascii, `\u%04x`, u)
+				}
+			}
+			s = ascii.String()
+		}
+		forms = append(forms, s)
+	}
+	return forms
 }
 
 // base64Core returns the characters that appear wherever value sits offset

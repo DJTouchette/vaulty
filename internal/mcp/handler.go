@@ -27,6 +27,9 @@ type Handler struct {
 	// server is attached.
 	confirm func(message string) (bool, error)
 
+	// during runs a command so that the client can still stop it.
+	during func(func(context.Context))
+
 	// refresh reopens the vault and policy after either changed on disk.
 	refresh *refresher
 }
@@ -83,13 +86,22 @@ func (h *Handler) handleRequest(args json.RawMessage) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("secret %q not found", params.SecretName)
 	}
-	if err := h.approve([]string{params.SecretName}, params.Method+" "+loggedURL); err != nil {
+	var details strings.Builder
+	fmt.Fprintf(&details, "%s %s", params.Method, params.URL)
+	for _, k := range slices.Sorted(maps.Keys(params.Headers)) {
+		fmt.Fprintf(&details, "\n%s: %s", k, params.Headers[k])
+	}
+	if params.Body != "" {
+		fmt.Fprintf(&details, "\n\n%s", params.Body)
+	}
+	if err := h.approve([]string{params.SecretName}, details.String()); err != nil {
 		return "", err
 	}
 
 	sp := h.config.GetSecretPolicy(params.SecretName)
 	result, err := proxy.DoRequest(params.Method, params.URL, params.Headers, params.Body, secretValue, proxy.InjectMode(sp.InjectAs), sp.HeaderName, h.redactor)
 	if err != nil {
+		h.logger.LogFailed("proxy", params.SecretName, loggedURL, err)
 		return "", err
 	}
 	h.logger.LogProxy(params.SecretName, params.Method, loggedURL, result.StatusCode)
@@ -135,14 +147,24 @@ func (h *Handler) handleExec(args json.RawMessage) (string, error) {
 		}
 		secrets[name] = val
 	}
-	if err := h.approve(names, logged); err != nil {
+	action := params.Command
+	if params.WorkingDir != "" {
+		action += "\n\nin " + params.WorkingDir
+	}
+	if err := h.approve(names, action); err != nil {
 		return "", err
 	}
 
-	result, err := executor.Run(context.Background(), executor.Spec{
-		Line: params.Command, Argv: argv, Secrets: secrets, WorkDir: params.WorkingDir,
-	}, h.redactor)
+	var result *executor.Result
+	h.during(func(ctx context.Context) {
+		result, err = executor.Run(ctx, executor.Spec{
+			Line: params.Command, Argv: argv, Secrets: secrets, WorkDir: params.WorkingDir,
+		}, h.redactor)
+	})
 	if err != nil {
+		for _, name := range names {
+			h.logger.LogFailed("exec", name, logged, err)
+		}
 		return "", err
 	}
 	for _, name := range names {
@@ -158,6 +180,8 @@ func (h *Handler) handleExec(args json.RawMessage) (string, error) {
 	return sb.String(), nil
 }
 
+const maxPromptLength = 4000
+
 // approve asks the person at the client before a secret is used, unless every
 // secret involved has auto_approve. The question goes from the server to the
 // client's own prompt, so the agent neither sees nor answers it.
@@ -166,6 +190,11 @@ func (h *Handler) approve(names []string, action string) error {
 		return nil
 	}
 	list := strings.Join(names, ", ")
+	action = h.redactor.RedactString(action)
+	if shown := []rune(action); len(shown) > maxPromptLength {
+		// Asking about something partly hidden would not be asking.
+		return fmt.Errorf("this is too long to show the user for approval (%d characters, limit %d): put the content in a file, or have them set auto_approve", len(shown), maxPromptLength)
+	}
 	if h.confirm == nil {
 		return errCannotAsk
 	}

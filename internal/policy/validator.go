@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -13,7 +14,7 @@ import (
 // with no limits, [secrets.NAME] on its own, still allows everything.
 func (c *Config) requirePolicy(name string) (SecretPolicy, error) {
 	sp, ok := c.Secrets[name]
-	if !ok {
+	if !ok || sp.unset() {
 		return sp, fmt.Errorf("secret %s has no policy: allow a use with 'vaulty allow %s --domains <host>' or '--commands <program>'", name, name)
 	}
 	return sp, nil
@@ -21,8 +22,53 @@ func (c *Config) requirePolicy(name string) (SecretPolicy, error) {
 
 // HasPolicy reports whether the secret has an entry in the config.
 func (c *Config) HasPolicy(name string) bool {
-	_, ok := c.Secrets[name]
-	return ok
+	sp, ok := c.Secrets[name]
+	return ok && !sp.unset()
+}
+
+// unset reports whether the entry only records where 'backend pull' got the
+// secret. Nobody has decided what it may be used for yet.
+func (sp SecretPolicy) unset() bool {
+	return sp.Backend != "" && len(sp.AllowedDomains) == 0 && len(sp.AllowedCommands) == 0
+}
+
+// Describe says in a few words what a secret may be used for.
+func (c *Config) Describe(name string) string {
+	if !c.HasPolicy(name) {
+		return "nothing"
+	}
+	sp := c.Secrets[name]
+	var uses []string
+	if len(sp.AllowedDomains) > 0 {
+		uses = append(uses, "requests to "+strings.Join(sp.AllowedDomains, ", "))
+	}
+	if len(sp.AllowedCommands) > 0 {
+		uses = append(uses, "the commands "+strings.Join(sp.AllowedCommands, ", "))
+	}
+	if uses == nil {
+		uses = append(uses, "any command and any https host")
+	}
+	if len(sp.AlsoInject) > 0 {
+		uses = append(uses, "together with "+strings.Join(sp.AlsoInject, ", "))
+	}
+	if sp.AutoApprove {
+		uses = append(uses, "without asking you")
+	}
+	return strings.Join(uses, "; ")
+}
+
+// Loosens reports whether next allows a use that sp does not.
+func (sp SecretPolicy) Loosens(next SecretPolicy) bool {
+	if len(sp.AllowedDomains) == 0 && len(sp.AllowedCommands) == 0 {
+		return false // nothing is wider than no limits
+	}
+	if len(next.AllowedDomains) == 0 && len(next.AllowedCommands) == 0 {
+		return true
+	}
+	adds := func(old, new []string) bool {
+		return slices.ContainsFunc(new, func(s string) bool { return !slices.Contains(old, s) })
+	}
+	return adds(sp.AllowedDomains, next.AllowedDomains) || adds(sp.AllowedCommands, next.AllowedCommands) || adds(sp.AlsoInject, next.AlsoInject)
 }
 
 // ValidateDomain checks whether the secret may be sent to targetURL.

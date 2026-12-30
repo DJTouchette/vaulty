@@ -85,35 +85,37 @@ func (h *vaultHandle) reopen() (*vault.Vault, error) {
 // save writes the vault. Call syncDaemon once the policy is written too.
 func (h *vaultHandle) save() error { return h.Vault.Save(h.Path, h.Passphrase) }
 
-// syncDaemon has a running daemon take the saved vault and policy, so a change
-// is usable at once. The change is already on disk, so a problem here is a
-// warning. It reports whether the daemon is up to date.
-func (h *vaultHandle) syncDaemon(cfg *policy.Config) bool {
+func (h *vaultHandle) source() daemon.Source {
+	return daemon.Source{Path: h.Path, Passphrase: h.Passphrase, Identity: h.Identity}
+}
+
+// syncDaemon has a running daemon take the saved vault, and the policies of the
+// named secrets, so a change is usable at once. Only those: other edits to the
+// policy file may not be the user's. The change is already on disk, so a problem
+// here is a warning.
+func (h *vaultHandle) syncDaemon(cfg *policy.Config, names ...string) {
+	if _, err := h.reloadDaemon(cfg, false, names); err != nil && !errors.Is(err, errNotRunning) {
+		fmt.Fprintf(os.Stderr, "Warning: the running daemon did not take this change (%v). Restart it to apply it.\n", err)
+	}
+}
+
+// reloadDaemon returns the policy changes the daemon applied.
+func (h *vaultHandle) reloadDaemon(cfg *policy.Config, all bool, names []string) ([]string, error) {
 	st, running := daemon.Running()
 	if !running {
-		return true
+		return nil, errNotRunning
 	}
-	client := daemon.NewClient(st.Socket, st.Port)
 	if st.Socket == "" && st.Port == 0 {
-		client = daemon.NewClient(cfg.Vault.Socket, cfg.Vault.HTTPPort)
+		return nil, errors.New("it is an older version")
 	}
-	resp, err := client.Send(daemon.Request{
-		Action:     "reload",
-		VaultPath:  vault.AbsPath(h.Path),
-		Passphrase: h.Passphrase,
-		Identity:   h.Identity,
-	})
-	if err == nil && resp.Error != "" {
-		err = errors.New(resp.Error)
-	}
+	resp, err := daemon.NewClient(st.Socket, st.Port).Reload(h.source(), all, names)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: the running daemon did not take this change (%v). Restart it to apply it.\n", err)
-		return false
+		return nil, err
 	}
-	if ours, err := filepath.Abs(cfg.Path()); err == nil && ours != resp.ConfigPath {
+	if ours, err := filepath.Abs(cfg.Path()); err == nil && (all || len(names) > 0) && ours != resp.ConfigPath {
 		fmt.Fprintf(os.Stderr, "Warning: the running daemon reads its policy from %s, but this command used %s.\n", resp.ConfigPath, ours)
 	}
-	return true
+	return resp.Changes, nil
 }
 
 // getPassphrase tries to retrieve the vault passphrase from (in order):

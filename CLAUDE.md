@@ -42,7 +42,9 @@ internal/audit/              append-only JSONL audit logger
 - The redaction engine catches raw, base64, hex, URL-encoded and JSON-escaped secret values in all output streams. Error text that can hold a URL or command is redacted too.
 - Policy enforcement happens before every action: domain allowlists for HTTP proxy, command allowlists for exec. A secret with only one kind of list can't be used the other way, and a secret with no entry can't be used at all (`internal/policy`).
 - A secret with `allowed_commands` never reaches a shell: `PlanCommand` splits the line into arguments and refuses anything that needs one. Don't add shell features there.
-- The policy file can be edited by the agent. The daemon rereads it only for a `reload` that proves the caller can open the vault, and the MCP server never loosens a secret it already serves.
+- The policy file can be edited by the agent. The daemon rereads it only for a `reload` that proves the caller can open the vault (`internal/daemon/reload.go`), and then only for the secrets named. The MCP server drops `auto_approve` for a secret whose policy got wider.
+- The PID file and socket can be faked by the agent. Never send the daemon a passphrase or key.
+- Commands that change the vault or policy are wrapped in `oneAtATime`, a lock across processes.
 - `internal/fsutil` replaces files atomically. Use it for the vault, config, recipients and any file holding secret values.
 - Child processes never inherit `VAULTY_PASSPHRASE` or `VAULTY_IDENTITY`.
 - The daemon serves requests over both Unix socket (primary) and localhost HTTP (fallback). The HTTP port needs the token in `~/.config/vaulty/daemon.token` and refuses requests with an `Origin`. Both use the same JSON request/response protocol defined in `internal/daemon/protocol.go`.

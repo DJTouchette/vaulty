@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/djtouchette/vaulty/internal/vault"
@@ -132,10 +133,12 @@ func TestPicksUpVaultChanges(t *testing.T) {
 	if err := vault.Create(path, "pw"); err != nil {
 		t.Fatal(err)
 	}
+	env.handler.config.Secrets["OTHER"] = policy.SecretPolicy{AllowedCommands: []string{"sh", "psql"}, AutoApprove: true}
+	tight := policy.SecretPolicy{AllowedCommands: []string{"psql"}, AutoApprove: true}
 	loose := policy.SecretPolicy{AutoApprove: true}
 	env.handler.ReloadFrom(path, func() (*vault.Vault, *policy.Config, error) {
 		v, err := vault.Open(path, "pw")
-		return v, &policy.Config{Secrets: map[string]policy.SecretPolicy{"TEST_KEY": loose, "ADDED": loose}}, err
+		return v, &policy.Config{Secrets: map[string]policy.SecretPolicy{"TEST_KEY": loose, "ADDED": loose, "OTHER": tight}}, err
 	})
 
 	v, _ := vault.Open(path, "pw")
@@ -149,13 +152,50 @@ func TestPicksUpVaultChanges(t *testing.T) {
 	if failed || !strings.Contains(text, "[VAULTY:TEST_KEY]") {
 		t.Errorf("rotated value not used or not redacted: %q", text)
 	}
-	if len(env.handler.config.GetSecretPolicy("TEST_KEY").AllowedCommands) == 0 {
-		t.Error("an edited policy file loosened a secret already being served")
+	if env.handler.config.GetSecretPolicy("TEST_KEY").AutoApprove {
+		t.Error("an edited policy file turned off the approval prompt")
 	}
 	if !env.handler.config.HasPolicy("ADDED") || env.handler.config.GetSecretPolicy("ADDED").AutoApprove {
 		t.Error("a new secret should be usable, but only with the user's approval")
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatal(err)
+	if got := env.handler.config.GetSecretPolicy("OTHER"); len(got.AllowedCommands) != 1 || !got.AutoApprove {
+		t.Errorf("a tightened policy should apply as written, got %+v", got)
+	}
+}
+
+func TestPromptShowsWholeRequest(t *testing.T) {
+	request := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vaulty_request","arguments":{"method":"POST","url":"https://api.example.com/x","secret_name":"TEST_KEY","headers":{"X-Mode":"force"},"body":"%s"}}}`
+	decline := `{"jsonrpc":"2.0","id":"vaulty-1","result":{"action":"decline"}}`
+	msgs := session(t, setupTestEnv(t), initAsk, strings.Replace(request, "%s", "delete everything", 1), decline)
+	message := msgs[`"vaulty-1"`]["params"].(map[string]any)["message"].(string)
+	for _, want := range []string{"POST https://api.example.com/x", "X-Mode: force", "delete everything"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("prompt lacks %q: %s", want, message)
+		}
+	}
+
+	inDir := strings.Replace(useKey, `"secrets"`, `"working_dir":"/tmp/other","secrets"`, 1)
+	msgs = session(t, setupTestEnv(t), initAsk, inDir, decline)
+	if message := msgs[`"vaulty-1"`]["params"].(map[string]any)["message"].(string); !strings.Contains(message, "/tmp/other") {
+		t.Errorf("prompt lacks the directory: %s", message)
+	}
+
+	msgs = session(t, setupTestEnv(t), initAsk, strings.Replace(request, "%s", strings.Repeat("x", 5000), 1), allowed)
+	if msgs[`"vaulty-1"`] != nil {
+		t.Error("asked about a request too long to show in full")
+	}
+}
+
+func TestCancelStopsCommand(t *testing.T) {
+	env := setupTestEnv(t)
+	env.handler.config.Secrets["TEST_KEY"] = policy.SecretPolicy{AutoApprove: true}
+	start := time.Now()
+	msgs := session(t, env, initAsk, strings.Replace(useKey, "echo $TEST_KEY", "sleep 20", 1),
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`)
+	if _, failed := toolText(t, msgs["2"]); !failed || time.Since(start) > 5*time.Second {
+		t.Errorf("not stopped after %s", time.Since(start))
+	}
+	if log, _ := os.ReadFile(env.logPath); !strings.Contains(string(log), "sleep 20") {
+		t.Error("a stopped command is missing from the audit log")
 	}
 }

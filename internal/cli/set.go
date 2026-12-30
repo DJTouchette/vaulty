@@ -22,6 +22,9 @@ func (f *policyFlags) register(cmd *cobra.Command) {
 func (f *policyFlags) apply(cmd *cobra.Command, cfg *policy.Config, name string) error {
 	sp := cfg.GetSecretPolicy(name)
 	if !cfg.HasPolicy(name) {
+		if cmd.Name() == "allow" && f.domains == "" && f.commands == "" {
+			return fmt.Errorf("%s has no limits yet: pass --domains or --commands", name)
+		}
 		sp.Vault = vaultName // so exec and proxy know where to look
 	}
 	if cmd.Flags().Changed("description") {
@@ -80,9 +83,9 @@ func newSetCmd() *cobra.Command {
 			if err := flags.apply(cmd, cfg, name); err != nil {
 				return err
 			}
-			h.syncDaemon(cfg)
+			h.syncDaemon(cfg, name)
 
-			fmt.Printf("Secret %s stored.\n", name)
+			fmt.Printf("Secret %s stored. It may be used for: %s.\n", name, cfg.Describe(name))
 			return nil
 		},
 	}
@@ -129,9 +132,9 @@ A secret with only domains cannot be used by commands, and the other way round.`
 			if err := h.save(); err != nil {
 				return err
 			}
-			h.syncDaemon(cfg)
+			h.syncDaemon(cfg, name)
 
-			fmt.Printf("Policy for %s updated.\n", name)
+			fmt.Printf("%s may now be used for: %s.\n", name, cfg.Describe(name))
 			return nil
 		},
 	}

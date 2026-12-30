@@ -35,10 +35,11 @@ func (r *refresher) changed() bool {
 	return true
 }
 
-// reloadIfChanged takes new and changed values from the vault. From the policy
-// file it takes only entries for secrets that had none: the agent can write to
-// that file, so an edit must not loosen a limit this server already enforces,
-// or skip the user's approval. Those changes apply when the server restarts.
+// reloadIfChanged takes the changed vault and policies.
+//
+// The agent can write to the policy file, so an edit there must not let it use
+// a secret in a new way unseen: when a policy got wider, or is new, the user is
+// asked about each use whatever auto_approve says, until the server restarts.
 func (h *Handler) reloadIfChanged() {
 	if h.refresh == nil || !h.refresh.changed() {
 		return
@@ -48,13 +49,13 @@ func (h *Handler) reloadIfChanged() {
 		log.Printf("vault changed but could not be reopened: %v", err)
 		return
 	}
-	for _, name := range fresh.List() {
-		if !h.config.HasPolicy(name) && cfg.HasPolicy(name) {
-			sp := cfg.GetSecretPolicy(name)
+	for name, sp := range cfg.Secrets {
+		if !h.config.HasPolicy(name) || h.config.GetSecretPolicy(name).Loosens(sp) || !h.config.GetSecretPolicy(name).AutoApprove {
 			sp.AutoApprove = false
-			h.config.SetSecretPolicy(name, sp)
+			cfg.Secrets[name] = sp
 		}
 	}
+	h.config.Secrets = cfg.Secrets // shared with the resource handler
 	h.vault.ReplaceWith(fresh)
 	h.redactor = proxy.NewRedactor(h.vault.Values())
 }

@@ -44,6 +44,9 @@ func Run(ctx context.Context, spec Spec, redactor *proxy.Redactor) (*Result, err
 			args = append(args, w.Expand(spec.Secrets))
 		}
 		name, args = args[0], args[1:]
+		if err := checkDirect(name, args); err != nil {
+			return nil, err
+		}
 	} else {
 		name, args = shellCommand(spec.Line)
 	}

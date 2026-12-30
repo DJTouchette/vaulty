@@ -36,12 +36,20 @@ type Daemon struct {
 	pidPath     string
 	idleTimeout time.Duration
 	idleTimer   *time.Timer
-	mu          sync.Mutex // guards idleTimer
+	mu          sync.Mutex // guards idleTimer and active
+	active      int        // requests being handled
 
 	// state guards vaults, config and redactor, which a reload replaces.
 	state      sync.RWMutex
-	vaultPaths map[string]string // vault name to absolute file path
 	configPath string
+
+	// defaultName is another name for the default vault: the one it was chosen by
+	// with 'start --vault'.
+	defaultName string
+
+	reloading sync.Mutex // guards challenge and allows one reload at a time
+	sources   map[string]Source
+	challenge string
 }
 
 // New creates a new daemon with the given vaults and config.
@@ -60,17 +68,13 @@ func New(vaults map[string]*vault.Vault, cfg *policy.Config) (*Daemon, error) {
 		}
 	}
 
-	paths := make(map[string]string, len(vaults))
-	for name := range vaults {
-		paths[name] = vault.AbsPath(vault.ResolveVaultPath(name, cfg.Vault.Path))
-	}
 	configPath := cfg.Path()
 	if abs, err := filepath.Abs(configPath); err == nil && configPath != "" {
 		configPath = abs
 	}
 
 	return &Daemon{
-		vaultPaths:  paths,
+		sources:     map[string]Source{},
 		configPath:  configPath,
 		vaults:      vaults,
 		config:      cfg,
@@ -91,12 +95,14 @@ func newRedactor(vaults map[string]*vault.Vault) *proxy.Redactor {
 	return proxy.NewRedactor(sets...)
 }
 
-// SetDefaultVaultPath records which file the default vault was opened from,
-// when it is not the one the config names (start --vault).
-func (d *Daemon) SetDefaultVaultPath(path string) { d.vaultPaths[""] = vault.AbsPath(path) }
+// SetDefaultName makes the default vault answer to its own name too.
+func (d *Daemon) SetDefaultName(name string) { d.defaultName = name }
 
 // getVault returns the vault for the given name ("" for default).
 func (d *Daemon) getVault(name string) (*vault.Vault, error) {
+	if name == d.defaultName {
+		name = ""
+	}
 	v, ok := d.vaults[name]
 	if !ok {
 		if name == "" {
@@ -204,16 +210,27 @@ func requireToken(token string, next http.Handler) http.Handler {
 	})
 }
 
-func (d *Daemon) resetIdle() {
+// busy keeps the idle timeout from running until the returned function is
+// called, so a long command is not cut off.
+func (d *Daemon) busy() (done func()) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.active++
 	if d.idleTimer != nil {
-		d.idleTimer.Reset(d.idleTimeout)
+		d.idleTimer.Stop()
+	}
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.active--
+		if d.active == 0 && d.idleTimer != nil {
+			d.idleTimer.Reset(d.idleTimeout)
+		}
 	}
 }
 
 func (d *Daemon) handleRequest(w http.ResponseWriter, r *http.Request) {
-	d.resetIdle()
+	defer d.busy()()
 
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, Response{Error: "POST required"})
@@ -239,7 +256,6 @@ func (d *Daemon) handleRequest(w http.ResponseWriter, r *http.Request) {
 		resp = d.handleProxy(req)
 	case "exec":
 		resp = d.handleExec(r.Context(), req)
-		d.resetIdle() // it may have run for longer than the idle timeout
 	case "list":
 		resp = d.handleList()
 	case "ping":
@@ -285,6 +301,7 @@ func (d *Daemon) handleProxy(req Request) Response {
 
 	result, err := proxy.DoRequest(req.Method, req.URL, req.Headers, req.Body, secretValue, proxy.InjectMode(sp.InjectAs), sp.HeaderName, redactor)
 	if err != nil {
+		d.logger.LogFailed("proxy", req.Secret, redactor.RedactString(req.URL), err)
 		return Response{Error: err.Error()}
 	}
 
@@ -301,7 +318,7 @@ func (d *Daemon) handleProxy(req Request) Response {
 func (d *Daemon) denied(redactor *proxy.Redactor, secret, target string, reason error) {
 	target = redactor.RedactString(target)
 	d.logger.LogDenied(secret, target, reason.Error())
-	d.notifier.NotifyDenied(secret, target, reason.Error())
+	go d.notifier.NotifyDenied(secret, target, reason.Error())
 }
 
 // lookup finds a secret's value in the requested vault, the one its policy
@@ -341,6 +358,9 @@ func (d *Daemon) handleExec(ctx context.Context, req Request) Response {
 	logged := redactor.RedactString(cmd.String())
 	result, err := executor.Run(ctx, *spec, redactor)
 	if err != nil {
+		for _, name := range names {
+			d.logger.LogFailed("exec", name, logged, err)
+		}
 		return Response{Error: err.Error()}
 	}
 	for _, name := range names {
@@ -374,65 +394,6 @@ func (d *Daemon) prepareExec(vaultName string, names *[]string, cmd policy.Comma
 		}
 	}
 	return &executor.Spec{Line: cmd.Line, Argv: argv, Secrets: secrets}, d.redactor, nil
-}
-
-// handleReload re-reads one vault and the policy file.
-//
-// The policy file is writable by the agent, so a reload must not become a way
-// to loosen a limit: the caller has to prove it can open the vault, which is
-// the same bar as restarting the daemon.
-func (d *Daemon) handleReload(req Request) Response {
-	name, found := "", false
-	for n, path := range d.vaultPaths {
-		if path == req.VaultPath {
-			name, found = n, true
-			break
-		}
-	}
-	if !found {
-		return Response{Error: fmt.Sprintf("the running daemon has not loaded %s", req.VaultPath)}
-	}
-
-	var fresh *vault.Vault
-	var err error
-	if req.Identity != "" {
-		fresh, err = vault.OpenWithIdentity(req.VaultPath, req.Identity)
-	} else {
-		fresh, err = vault.Open(req.VaultPath, req.Passphrase)
-	}
-	if err != nil {
-		return Response{Error: err.Error()}
-	}
-
-	d.state.Lock()
-	defer d.state.Unlock()
-	if _, statErr := os.Stat(d.configPath); d.configPath != "" && statErr == nil {
-		cfg, err := policy.LoadOrDefault(d.configPath)
-		if err != nil {
-			fresh.Zero()
-			return Response{Error: err.Error()}
-		}
-		// Opening this vault proves nothing about the others, so the policies
-		// of the secrets they hold stay as they are.
-		for other, v := range d.vaults {
-			if other == name {
-				continue
-			}
-			for _, secret := range v.List() {
-				if d.config.HasPolicy(secret) {
-					cfg.SetSecretPolicy(secret, d.config.GetSecretPolicy(secret))
-				} else {
-					cfg.RemoveSecretPolicy(secret)
-				}
-			}
-		}
-		d.config = cfg
-	}
-	d.vaults[name].Zero()
-	d.vaults[name] = fresh
-	d.redactor = newRedactor(d.vaults)
-	log.Printf("Reloaded %s", req.VaultPath)
-	return Response{OK: true, ConfigPath: d.configPath}
 }
 
 func (d *Daemon) handleList() Response {

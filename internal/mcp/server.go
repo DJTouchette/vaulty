@@ -66,6 +66,7 @@ func NewServer(handler *Handler, resources *ResourceHandler, reader io.Reader, w
 		writer:    writer,
 	}
 	handler.confirm = s.ask
+	handler.during = s.during
 	return s
 }
 

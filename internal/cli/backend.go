@@ -19,7 +19,7 @@ func newBackendCmd() *cobra.Command {
 	cmd.AddCommand(
 		newBackendListCmd(),
 		newBackendSecretsCmd(),
-		newBackendPullCmd(),
+		oneAtATime(newBackendPullCmd()),
 	)
 
 	return cmd
@@ -171,9 +171,10 @@ func newBackendPullCmd() *cobra.Command {
 				return fmt.Errorf("writing config: %w", err)
 			}
 
-			h.syncDaemon(cfg)
+			h.syncDaemon(cfg, vaultName)
 
 			fmt.Printf("Secret %q pulled from %s and stored as %q.\n", secretName, backendName, vaultName)
+			noteMissingPolicies(cfg, []string{vaultName})
 			return nil
 		},
 	}

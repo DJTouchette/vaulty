@@ -60,19 +60,27 @@ func newStartCmd() *cobra.Command {
 			}
 
 			vaults := map[string]*vault.Vault{"": h.Vault}
+			sources := map[string]daemon.Source{"": h.source()}
 			for _, name := range splitTrim(extraVaults) {
+				if name == vaultName {
+					continue // already loaded as the default
+				}
 				nh, err := openVault(vault.ResolveVaultPath(name, cfg.Vault.Path))
 				if err != nil {
 					return fmt.Errorf("opening vault %q: %w", name, err)
 				}
 				vaults[name] = nh.Vault
+				sources[name] = nh.source()
 			}
 
 			d, err := daemon.New(vaults, cfg)
 			if err != nil {
 				return err
 			}
-			d.SetDefaultVaultPath(vaultPath)
+			d.SetDefaultName(vaultName)
+			for name, src := range sources {
+				d.SetSource(name, src)
+			}
 			fmt.Printf("Vaulty daemon started (pid %d)\n", os.Getpid())
 			return d.Run(context.Background())
 		},

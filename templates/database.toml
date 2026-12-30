@@ -16,7 +16,7 @@
 #   - "mongosh"       MongoDB shell
 #   - "sqlite3"       SQLite CLI
 #
-# "prisma" also covers npx, bunx and pnpm exec. Don't add "npx" itself: that
+# "prisma" also covers "npx prisma" and "pnpm exec prisma". Don't add "npx" itself: that
 # would let any package use the secret.
 
 [secrets.DATABASE_URL]

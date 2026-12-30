@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 	"github.com/spf13/cobra"
@@ -202,6 +204,98 @@ func TestHandEditsNeedReload(t *testing.T) {
 	s.env = []string{"VAULTY_PASSPHRASE=" + passphrase}
 	s.ok("reload")
 	s.ok("exec", "--secret", "K", "--", "printenv", "K")
+}
+
+func TestConcurrentChangesAllSurvive(t *testing.T) {
+	s := newSandbox(t)
+	s.ok("init")
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			if _, errOut, ok := s.try("", "set", fmt.Sprintf("P%d", i), "--value", "value", "--commands", "psql"); !ok {
+				t.Error(errOut)
+			}
+		})
+	}
+	wg.Wait()
+	out := s.ok("list")
+	for i := range 6 {
+		if !strings.Contains(out, fmt.Sprintf("P%d", i)) {
+			t.Errorf("P%d was lost:\n%s", i, out)
+		}
+	}
+}
+
+func TestNamedVault(t *testing.T) {
+	s := newSandbox(t)
+	s.ok("init")
+	s.ok("init", "-V", "work")
+	s.ok("set", "W", "-V", "work", "--value", "work-value", "--commands", "printenv")
+	s.ok("start", "-V", "work")
+	s.ok("exec", "--secret", "W", "--", "printenv", "W")
+	s.ok("exec", "-V", "work", "--secret", "W", "--", "printenv", "W")
+	s.ok("stop")
+	s.ok("start", "--vaults", "work")
+	s.ok("exec", "--secret", "W", "--", "printenv", "W")
+}
+
+func TestLongCommandOutlivesIdleTimeout(t *testing.T) {
+	s := newSandbox(t)
+	s.writeConfig("idle_timeout = \"1s\"\n")
+	s.ok("init")
+	s.ok("set", "K", "--value", "value-123")
+	s.ok("start")
+	s.ok("exec", "--secret", "K", "--", "sleep", "2")
+	time.Sleep(1500 * time.Millisecond)
+	s.fails("not running", "stop")
+}
+
+func TestStoppedCommandIsAudited(t *testing.T) {
+	s := newSandbox(t)
+	s.ok("init")
+	s.ok("set", "K", "--value", "value-123")
+	s.ok("start")
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "exec", "--secret", "K", "--", "touch started; sleep 30")
+	cmd.Dir, cmd.Env = s.dir, []string{"HOME=" + s.home, "PATH=" + os.Getenv("PATH"), "VAULTY_TEST_RUN=vaulty"}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { _, err := os.Stat(filepath.Join(s.dir, "started")); return err == nil })
+	cmd.Process.Kill()
+	cmd.Wait()
+	waitFor(t, func() bool {
+		log, _ := os.ReadFile(filepath.Join(s.home, ".config", "vaulty", "audit.log"))
+		return strings.Contains(string(log), "sleep 30")
+	})
+}
+
+func waitFor(t *testing.T, done func() bool) {
+	t.Helper()
+	for range 100 {
+		if done() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("timed out")
+}
+
+func TestInitForceLeavesTeamKeysBehind(t *testing.T) {
+	s := newSandbox(t)
+	s.ok("init")
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(s.home, "key.txt")
+	if err := os.WriteFile(key, []byte(id.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.ok("team", "add", id.Recipient().String(), "--identity", key)
+	s.ok("init", "--force")
+	s.ok("set", "K", "--value", "v")
+	s.ok("list")
 }
 
 func TestSetKeepsUnmentionedLimits(t *testing.T) {

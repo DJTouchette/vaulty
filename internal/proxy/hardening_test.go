@@ -23,6 +23,12 @@ func TestRedactEncodedForms(t *testing.T) {
 	if got := r.RedactString(hex.EncodeToString([]byte(secret))); got != "[VAULTY:K:hex]" {
 		t.Errorf("hex: %s", got)
 	}
+	odd := NewRedactor(map[string]string{"K": "a/b\"&é"})
+	for _, form := range []string{`a\/b\"&é`, `a/b\"\u0026é`, `a/b\"&\u00e9`, `a\/b\"&\u00e9`} {
+		if got := odd.RedactString(form); got != "[VAULTY:K]" {
+			t.Errorf("%s: %s", form, got)
+		}
+	}
 	if got := r.RedactString(`{"key":"sk/live+\"9f3kd82\""}`); got != `{"key":"[VAULTY:K]"}` {
 		t.Errorf("json: %s", got)
 	}

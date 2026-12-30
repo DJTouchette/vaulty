@@ -19,7 +19,7 @@ type Entry struct {
 	Status    int    `json:"status,omitempty"`  // HTTP status code
 	Command   string `json:"command,omitempty"` // for exec
 	ExitCode  *int   `json:"exit_code,omitempty"`
-	Reason    string `json:"reason,omitempty"` // for denied
+	Reason    string `json:"reason,omitempty"` // for denied, or a use that failed
 }
 
 // Logger writes append-only audit log entries.
@@ -81,6 +81,17 @@ func (l *Logger) LogExec(secret, command string, exitCode int) error {
 		Secret:   secret,
 		Command:  command,
 		ExitCode: &exitCode,
+	})
+}
+
+// LogFailed logs a use that was allowed but did not finish. The secret may have
+// been used before it failed or was stopped.
+func (l *Logger) LogFailed(action, secret, target string, reason error) error {
+	return l.Log(Entry{
+		Action: action,
+		Secret: secret,
+		Target: target,
+		Reason: reason.Error(),
 	})
 }
 

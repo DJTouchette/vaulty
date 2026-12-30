@@ -53,7 +53,7 @@ func newInitCmd() *cobra.Command {
 				return err
 			}
 
-			path := cfg.Vault.Path
+			path := resolveVaultPath(cfg.Vault.Path)
 
 			if vault.Exists(path) && !force {
 				return fmt.Errorf("vault already exists at %s (use --force to overwrite)", path)
@@ -144,11 +144,16 @@ func offerKeychainSave(vaultPath, passphrase string) {
 // backUpVault moves an existing vault aside, so --force cannot destroy the only
 // copy of its secrets.
 func backUpVault(path string) error {
+	suffix := ".bak-" + time.Now().Format("20060102-150405")
+	// A leftover recipients list would re-encrypt the new vault to the old keys.
+	if err := vault.SetAsideRecipients(path, suffix); err != nil {
+		return err
+	}
 	if !vault.Exists(path) {
 		return nil
 	}
 	path = vault.AbsPath(path)
-	backup := path + ".bak-" + time.Now().Format("20060102-150405")
+	backup := path + suffix
 	if err := os.Rename(path, backup); err != nil {
 		return fmt.Errorf("backing up the existing vault: %w", err)
 	}

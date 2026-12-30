@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/djtouchette/vaulty/internal/daemon"
@@ -60,10 +59,14 @@ file alone must not be enough to loosen a limit.`,
 				return err
 			}
 			h.Vault.Zero()
-			if !h.syncDaemon(cfg) {
-				os.Exit(1)
+			changes, err := h.reloadDaemon(cfg, true, nil)
+			if err != nil {
+				return err
 			}
 			fmt.Println("Daemon reloaded.")
+			for _, c := range changes {
+				fmt.Println("  " + c)
+			}
 			return nil
 		},
 	}

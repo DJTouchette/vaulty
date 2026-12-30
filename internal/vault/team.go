@@ -164,6 +164,23 @@ func ChangeRecipients(vaultPath string, change, save func() error) error {
 	return err
 }
 
+// SetAsideRecipients renames the recipients list out of the way of a new vault.
+// It refuses when other vaults in the folder still use the list.
+func SetAsideRecipients(vaultPath, suffix string) error {
+	path := recipientsFile(vaultPath)
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	}
+	vaultPath = AbsPath(vaultPath)
+	others, _ := filepath.Glob(filepath.Join(filepath.Dir(vaultPath), "*.age"))
+	for _, other := range others {
+		if other != vaultPath {
+			return fmt.Errorf("%s shares its team keys (%s) with this vault: move one of them to another folder first", other, path)
+		}
+	}
+	return os.Rename(path, path+suffix)
+}
+
 // CanOpen reports whether the identity file could open a vault encrypted for
 // the current recipients.
 func CanOpen(vaultPath, identityFile string) error {

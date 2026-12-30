@@ -176,3 +176,20 @@ func TestWriteDotenvRevealed(t *testing.T) {
 		t.Errorf("got %q, want %q", strings.TrimSpace(buf.String()), "KEY=secret_value")
 	}
 }
+
+func TestDotenvRoundTrip(t *testing.T) {
+	want := map[string]string{"A": "pa #ss", "B": "it's \\n $x", "C": "line1\nline2", "D": `say "hi"`, "E": "plain=value", "F": " padded "}
+	var buf bytes.Buffer
+	if err := WriteDotenv(&buf, want, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseDotenv(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+}

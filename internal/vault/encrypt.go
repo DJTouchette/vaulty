@@ -123,6 +123,25 @@ func DecryptWithIdentity(identityFile string, ciphertext []byte) ([]byte, error)
 }
 
 // parseIdentitiesFromFile reads an age identity file and returns the identities.
+// EncryptForIdentity encrypts plaintext so that only the identity file can
+// decrypt it.
+func EncryptForIdentity(identityFile string, plaintext []byte) ([]byte, error) {
+	identities, err := parseIdentitiesFromFile(identityFile)
+	if err != nil {
+		return nil, err
+	}
+	var recipients []age.Recipient
+	for _, id := range identities {
+		if x, ok := id.(*age.X25519Identity); ok {
+			recipients = append(recipients, x.Recipient())
+		}
+	}
+	if len(recipients) == 0 {
+		return nil, fmt.Errorf("%s holds no X25519 identity", identityFile)
+	}
+	return EncryptMulti("", recipients, plaintext)
+}
+
 func parseIdentitiesFromFile(path string) ([]age.Identity, error) {
 	f, err := os.Open(path)
 	if err != nil {

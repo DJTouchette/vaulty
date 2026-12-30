@@ -70,7 +70,7 @@ Your MCP client starts the server itself. It opens the vault directly, so it doe
 
 **You approve each use.** Vaulty has your MCP client show you the exact command or URL, and waits up to 5 minutes for your answer. The agent can't see or answer that prompt.
 
-This needs a client that supports MCP elicitation. Without it, the use is refused. Set `auto_approve = true` on a secret to skip the question.
+This needs a client that supports MCP elicitation. Without it, the use is refused. Set `auto_approve = true` on a secret to skip the question. If you widen a secret's limits while the server runs, it asks anyway until it restarts.
 
 ## Policies
 
@@ -113,7 +113,7 @@ allowed_commands = ["psql", "prisma"]
 
 **Domains** match exactly, so list each subdomain. Add a port (`localhost:3000`) to allow only that one. Requests must use https, except to your own machine or to an entry written as `http://host`. Redirects to another host are returned, not followed.
 
-**Commands** match the program itself, found through your `PATH`. `psql` doesn't allow `./psql` or `echo psql`. An entry can include arguments (`aws s3`) or be a full path. Package runners are understood, so `prisma` also allows `npx prisma` and `pnpm exec prisma`.
+**Commands** match the program itself, found through your `PATH`. `psql` doesn't allow `./psql` or `echo psql`. An entry can include arguments (`aws s3`) or be a full path. `prisma` also allows it through `npx`, `bunx`, `uvx`, `bundle exec`, and the `exec`, `dlx` and `x` commands of npm, pnpm, yarn and bun. Allow others in full, such as `uv run prisma`, but note that some will run a file of that name in the current directory.
 
 A secret with `allowed_commands` runs without a shell, so its commands can't use pipes, redirects, `&&` or `$(...)`. Write `$NAME` where you need the value, in single quotes so your own shell leaves it alone:
 
@@ -121,7 +121,7 @@ A secret with `allowed_commands` runs without a shell, so its commands can't use
 vaulty exec --secret DATABASE_URL -- psql '$DATABASE_URL' -c 'select 1'
 ```
 
-**After editing `vaulty.toml` by hand,** run `vaulty reload` for the daemon, or restart your MCP client. Reloading needs your passphrase or key, so that an agent can't loosen a limit by editing the file.
+**After editing `vaulty.toml` by hand,** run `vaulty reload` for the daemon, or restart your MCP client. Reloading needs your passphrase or key, so that an agent can't loosen a limit by editing the file. It lists every limit that changed, so check that they are yours. `set` and `allow` only apply the secret you name.
 
 There is an annotated example in [`vaulty.example.toml`](vaulty.example.toml), and ready-made policies for common services in [`templates/`](templates/).
 
@@ -140,7 +140,7 @@ There is an annotated example in [`vaulty.example.toml`](vaulty.example.toml), a
 
 **What it doesn't do**
 
-- **Contain a command.** An allowed program has the real secret and can send it anywhere or write it to a file. Some can run other programs, such as `psql` with `\!`, and `npx` runs whatever is in `node_modules`. Redaction only covers output, and only the forms above. A reversed or split value gets through.
+- **Contain a command.** An allowed program has the real secret and can send it anywhere or write it to a file. Some can run other programs, such as `psql` with `\!`, and `npx` runs whatever the project has installed. Redaction only covers output, and only the forms above. A reversed or split value gets through.
 - **Tell you from the agent.** Any process running as you can use the running daemon, within the limits you set. Approval prompts exist only in the MCP server.
 - **Protect an unlocked vault.** If the agent has a shell and the vault opens without a prompt, through the keychain or `VAULTY_PASSPHRASE`, it can export your secrets or change their limits. Where that matters, leave the passphrase out of both and type it into `vaulty start`.
 
@@ -163,7 +163,7 @@ vaulty team list
 
 Adding or removing a key re-encrypts the vault straight away. Vaulty refuses a change that would lock you out. Removing the last key goes back to a passphrase.
 
-Share the vault file, the `recipients` file next to it, and `vaulty.toml`. Keep private keys to yourself.
+Share the vault file, the `.vaulty/recipients` file next to it, and `vaulty.toml`. Keep private keys to yourself.
 
 After `vaulty team remove <key>`, rotate every secret that person could read, because they may have kept a copy.
 

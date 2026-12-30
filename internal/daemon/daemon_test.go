@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"filippo.io/age"
 
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/djtouchette/vaulty/internal/vault"
@@ -441,47 +444,141 @@ func TestAlsoInject(t *testing.T) {
 	}
 }
 
+// reload plays the caller's side against d directly.
+func reload(d *Daemon, src Source, all bool, names ...string) (*Response, error) {
+	srv := httptest.NewServer(http.HandlerFunc(d.handleRequest))
+	defer srv.Close()
+	return (&Client{httpClient: srv.Client(), baseURL: srv.URL}).Reload(src, all, names)
+}
+
 func TestReload(t *testing.T) {
 	d := setupTestDaemon(t)
-	path := d.vaultPaths[""]
+	path := vault.AbsPath(d.config.Vault.Path)
+	good := Source{Path: path, Passphrase: "testpass"}
+	d.SetSource("", good)
 	d.configPath = filepath.Join(filepath.Dir(path), "vaulty.toml")
-	toml := "[secrets.NEW_KEY]\nallowed_commands = ['" + testBinary() + "']\n"
+	// The agent has widened DB_URL in the file; the user is adding NEW_KEY.
+	toml := "[secrets.NEW_KEY]\nallowed_commands = ['" + testBinary() + "']\n[secrets.DB_URL]\n"
 	if err := os.WriteFile(d.configPath, []byte(toml), 0600); err != nil {
 		t.Fatal(err)
 	}
 	v, _ := vault.Open(path, "testpass")
 	v.Set("NEW_KEY", "new-secret-value")
+	v.Set("DB_URL", "postgres://db")
 	if err := v.Save(path, "testpass"); err != nil {
 		t.Fatal(err)
 	}
 	use := Request{Command: echoEnvCmd("NEW_KEY"), Secrets: []string{"NEW_KEY"}}
 
-	// The agent can edit the policy file, so asking is not enough.
-	if resp := d.handleReload(Request{VaultPath: path, Passphrase: "guess"}); resp.OK {
+	if _, err := reload(d, Source{Path: path, Passphrase: "guess"}, true); err == nil {
 		t.Fatal("reload accepted a wrong passphrase")
+	}
+	d.handleReload(Request{VaultPath: path})
+	if resp := d.handleReload(Request{VaultPath: path, ReloadAll: true, Proof: "00"}); resp.OK {
+		t.Fatal("reload accepted a made-up proof")
 	}
 	if resp := d.handleExec(context.Background(), use); resp.OK {
 		t.Fatal("a refused reload still changed what is allowed")
 	}
-	if resp := d.handleReload(Request{VaultPath: path, Passphrase: "testpass"}); !resp.OK {
-		t.Fatal(resp.Error)
+
+	if _, err := reload(d, good, false, "NEW_KEY"); err != nil {
+		t.Fatal(err)
 	}
 	resp := d.handleExec(context.Background(), use)
 	if !resp.OK || !strings.Contains(resp.Stdout, "[VAULTY:NEW_KEY]") {
 		t.Errorf("new secret unusable or not redacted: %+v", resp)
+	}
+	if len(d.config.GetSecretPolicy("DB_URL").AllowedCommands) == 0 {
+		t.Error("changing one secret also applied an edit to another")
+	}
+
+	got, err := reload(d, good, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.config.GetSecretPolicy("DB_URL").AllowedCommands) != 0 || !strings.Contains(strings.Join(got.Changes, "\n"), "DB_URL: the commands") {
+		t.Errorf("a full reload should apply and report every change: %q", got.Changes)
+	}
+}
+
+// A proof is for exactly what was asked.
+func TestReloadProofCoversTheRequest(t *testing.T) {
+	d := setupTestDaemon(t)
+	path := vault.AbsPath(d.config.Vault.Path)
+	d.SetSource("", Source{Path: path, Passphrase: "testpass"})
+	resp := d.handleReload(Request{VaultPath: path})
+	plain, err := vault.Decrypt("testpass", resp.Challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := reloadProof(string(plain), Request{VaultPath: path, Secrets: []string{"DB_URL"}})
+	if resp := d.handleReload(Request{VaultPath: path, ReloadAll: true, Proof: proof}); resp.OK {
+		t.Error("a proof for one secret was accepted for all")
+	}
+}
+
+// A fake daemon must learn nothing: not the passphrase, and not the contents of
+// something it asks the caller to decrypt.
+func TestFakeDaemonLearnsNothing(t *testing.T) {
+	const pass = "correct-horse"
+	path := filepath.Join(t.TempDir(), "v.age")
+	if err := vault.Create(path, pass); err != nil {
+		t.Fatal(err)
+	}
+	stolen, _ := os.ReadFile(path)
+	var seen strings.Builder
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		body, _ := io.ReadAll(r.Body)
+		seen.Write(body)
+		json.NewEncoder(w).Encode(Response{OK: true, Challenge: stolen})
+	}))
+	defer srv.Close()
+	c := &Client{httpClient: srv.Client(), baseURL: srv.URL}
+	if _, err := c.Reload(Source{Path: path, Passphrase: pass}, true, nil); err == nil || calls != 1 {
+		t.Errorf("the caller answered a challenge that was the vault itself (calls %d, err %v)", calls, err)
+	}
+	if strings.Contains(seen.String(), pass) {
+		t.Error("the passphrase was sent")
+	}
+}
+
+func TestReloadWithIdentity(t *testing.T) {
+	d := setupTestDaemon(t)
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyFile, path := filepath.Join(dir, "key.txt"), filepath.Join(dir, "v.age")
+	if err := os.WriteFile(keyFile, []byte(id.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.AddRecipient(path, id.Recipient().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.vaults[""].Save(path, ""); err != nil {
+		t.Fatal(err)
+	}
+	src := Source{Path: path, Identity: keyFile}
+	d.SetSource("", src)
+	if _, err := reload(d, src, true); err != nil {
+		t.Error(err)
 	}
 }
 
 // Opening one vault must not be a way to loosen the limits of another.
 func TestReloadKeepsOtherVaultsPolicies(t *testing.T) {
 	d := setupMultiVaultDaemon(t)
-	d.vaultPaths["staging"] = filepath.Join(filepath.Dir(d.vaultPaths[""]), "vaults", "staging.age")
+	src := Source{Path: filepath.Join(filepath.Dir(d.config.Vault.Path), "vaults", "staging.age"), Passphrase: "testpass"}
+	d.SetSource("staging", src)
 	d.configPath = filepath.Join(t.TempDir(), "vaulty.toml")
 	if err := os.WriteFile(d.configPath, []byte("[secrets.DEFAULT_KEY]\n[secrets.STAGING_KEY]\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if resp := d.handleReload(Request{VaultPath: d.vaultPaths["staging"], Passphrase: "testpass"}); !resp.OK {
-		t.Fatal(resp.Error)
+	if _, err := reload(d, src, true); err != nil {
+		t.Fatal(err)
 	}
 	if got := d.config.GetSecretPolicy("DEFAULT_KEY").AllowedDomains; len(got) != 1 {
 		t.Errorf("DEFAULT_KEY lost its limits: %v", got)

@@ -147,23 +147,26 @@ func (c *Config) PlanCommand(names []string, cmd Command) (argv []Word, denied s
 
 var shells = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true, "cmd": true, "powershell": true, "pwsh": true}
 
-// launchers run another program named in their arguments. The value lists the
-// subcommands that do so; an empty string means the launcher needs none.
+// launchers run a program from a project's dependencies, named in their
+// arguments. The value lists the subcommands that do so; an empty string means
+// the launcher needs none.
+//
+// Launchers that also run a file or directory of that name in the current
+// directory (uv run, pipx run), or a script the project defines (yarn NAME,
+// poetry run, pipenv run), are left out: anyone who can write a file there would
+// decide what runs. A user can still allow one in full, such as "uv run prisma".
 var launchers = map[string][]string{
 	"npx": {""}, "bunx": {""}, "pnpx": {""}, "uvx": {""},
-	"npm": {"exec"}, "pnpm": {"exec", "dlx"}, "yarn": {"exec", "dlx", ""}, "bun": {"x"},
-	"uv": {"run"}, "poetry": {"run"}, "pipenv": {"run"}, "pipx": {"run"}, "bundle": {"exec"},
+	"npm": {"exec"}, "pnpm": {"exec", "dlx"}, "yarn": {"exec", "dlx"}, "bun": {"x"}, "bundle": {"exec"},
 }
 
-// launcherFlags cannot change which program the launcher runs. Others can
-// (npx --package, npm exec --call), so they are not skipped over.
-var launcherFlags = map[string]bool{
-	"--": true, "-y": true, "--yes": true, "--no": true, "--no-install": true, "--bun": true, "-s": true, "--silent": true,
-}
+// launcherFlags mean the same, or nothing, to every launcher and cannot change
+// which program it runs. Others can (npx --package, npm exec --call).
+var launcherFlags = map[string]bool{"--": true, "-y": true, "--yes": true, "--no": true, "--no-install": true}
 
 // packageVersion matches a plain version or tag. Other specifiers, such as
-// prisma@npm:other or prisma@file:./x, name a different package.
-var packageVersion = regexp.MustCompile(`^(.+)@[\w.^~+-]+$`)
+// prisma@npm:other, prisma@file:./x or prisma@., name a different package.
+var packageVersion = regexp.MustCompile(`^(.+)@[\^~]?\w[\w.+-]*$`)
 
 func commandAllowed(argv []Word, allowed []string) bool {
 	var words []string
