@@ -48,7 +48,7 @@ func newRemoveCmd() *cobra.Command {
 
 			h.Vault.Remove(name)
 
-			if err := h.Vault.Save(vaultPath, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
 
@@ -56,6 +56,7 @@ func newRemoveCmd() *cobra.Command {
 			if err := cfg.Write(); err != nil {
 				return fmt.Errorf("writing config: %w", err)
 			}
+			h.syncDaemon(cfg)
 
 			fmt.Println("Removed.")
 			return nil

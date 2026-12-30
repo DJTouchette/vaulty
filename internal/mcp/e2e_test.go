@@ -35,158 +35,6 @@ func isError(resp JSONRPCResponse) bool {
 	return ok && isErr.(bool)
 }
 
-// TestE2EFullSessionFlow tests a complete MCP session: initialize → list → discover → exec with approval → verify audit.
-func TestE2EFullSessionFlow(t *testing.T) {
-	env := setupTestEnv(t)
-
-	lines := []string{
-		// 1. Initialize
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		// 2. Client initialized notification (no response expected)
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		// 3. List tools
-		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
-		// 4. List secrets
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vaulty_list","arguments":{}}}`,
-		// 5. Check access for a matching URL
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vaulty_check_access","arguments":{"url":"https://api.example.com/data"}}}`,
-		// 6. Exec (requires approval since auto_approve is false by default)
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"echo hello $TEST_KEY","secrets":["TEST_KEY"]}}}`,
-		// 7. Check pending
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vaulty_pending","arguments":{}}}`,
-		// 8. Approve it
-		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-1","decision":"approve"}}}`,
-		// 9. Read secrets resource
-		`{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"vaulty://secrets"}}`,
-		// 10. Read audit resource (should have entries from exec)
-		`{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"vaulty://audit"}}`,
-	}
-
-	input := strings.Join(lines, "\n") + "\n"
-	responses := runServer(t, env, input)
-
-	// notifications/initialized produces no response, so we should get 9 responses
-	if len(responses) != 9 {
-		t.Fatalf("expected 9 responses, got %d", len(responses))
-	}
-
-	// 1. Initialize
-	initResult := responses[0].Result.(map[string]any)
-	if initResult["protocolVersion"] != protocolVersion {
-		t.Errorf("bad protocol version: %v", initResult["protocolVersion"])
-	}
-	caps := initResult["capabilities"].(map[string]any)
-	if _, ok := caps["tools"]; !ok {
-		t.Error("tools capability missing")
-	}
-	if _, ok := caps["resources"]; !ok {
-		t.Error("resources capability missing")
-	}
-
-	// 2. Tools list (response index 1 since notification produced nothing)
-	toolsResult := responses[1].Result.(map[string]any)
-	tools := toolsResult["tools"].([]any)
-	if len(tools) != 8 {
-		t.Errorf("expected 8 tools, got %d", len(tools))
-	}
-
-	// 3. List secrets — should show TEST_KEY but not the value
-	listText := resultText(t, responses[2])
-	if !strings.Contains(listText, "TEST_KEY") {
-		t.Errorf("list missing TEST_KEY: %q", listText)
-	}
-	if strings.Contains(listText, "secret_value_123") {
-		t.Error("list should not contain secret value")
-	}
-
-	// 4. Check access — should find TEST_KEY for api.example.com
-	accessText := resultText(t, responses[3])
-	if !strings.Contains(accessText, "TEST_KEY") {
-		t.Errorf("check_access should find TEST_KEY: %q", accessText)
-	}
-
-	// 5. Exec — should require approval
-	execText := resultText(t, responses[4])
-	if !strings.Contains(execText, "Approval required") {
-		t.Errorf("exec should require approval: %q", execText)
-	}
-	if !strings.Contains(execText, "approval-1") {
-		t.Errorf("exec should contain approval ID: %q", execText)
-	}
-
-	// 6. Pending list — should show the pending approval
-	pendingText := resultText(t, responses[5])
-	if !strings.Contains(pendingText, "approval-1") {
-		t.Errorf("pending should list approval-1: %q", pendingText)
-	}
-
-	// 7. Approve — should execute and redact
-	approveText := resultText(t, responses[6])
-	if strings.Contains(approveText, "secret_value_123") {
-		t.Error("approved exec should not contain raw secret")
-	}
-	if !strings.Contains(approveText, "[VAULTY:TEST_KEY]") {
-		t.Errorf("approved exec should contain redacted placeholder: %q", approveText)
-	}
-	if !strings.Contains(approveText, "exit code: 0") {
-		t.Errorf("approved exec should succeed: %q", approveText)
-	}
-
-	// 8. Secrets resource
-	secretsResult := responses[7].Result.(map[string]any)
-	secretsContents := secretsResult["contents"].([]any)
-	secretsText := secretsContents[0].(map[string]any)["text"].(string)
-	if !strings.Contains(secretsText, "TEST_KEY") {
-		t.Errorf("secrets resource should contain TEST_KEY: %q", secretsText)
-	}
-
-	// 9. Audit resource — should have the exec entry
-	auditResult := responses[8].Result.(map[string]any)
-	auditContents := auditResult["contents"].([]any)
-	auditText := auditContents[0].(map[string]any)["text"].(string)
-	if !strings.Contains(auditText, "exec") {
-		t.Errorf("audit should contain exec entry: %q", auditText)
-	}
-}
-
-// TestE2EApprovalDenyFlow tests the deny path in a multi-step session.
-func TestE2EApprovalDenyFlow(t *testing.T) {
-	env := setupTestEnv(t)
-
-	lines := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		// Request that needs approval
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"echo $TEST_KEY","secrets":["TEST_KEY"]}}}`,
-		// Deny it
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-1","decision":"deny"}}}`,
-		// Pending should be empty now
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vaulty_pending","arguments":{}}}`,
-	}
-
-	responses := runServer(t, env, strings.Join(lines, "\n")+"\n")
-	if len(responses) != 4 {
-		t.Fatalf("expected 4 responses, got %d", len(responses))
-	}
-
-	// Approval prompt
-	execText := resultText(t, responses[1])
-	if !strings.Contains(execText, "Approval required") {
-		t.Errorf("expected approval prompt: %q", execText)
-	}
-
-	// Deny
-	denyText := resultText(t, responses[2])
-	if !strings.Contains(denyText, "Denied") {
-		t.Errorf("expected denial message: %q", denyText)
-	}
-
-	// No pending after deny
-	pendingText := resultText(t, responses[3])
-	if !strings.Contains(pendingText, "No pending") {
-		t.Errorf("expected no pending after deny: %q", pendingText)
-	}
-}
-
 // TestE2EAutoApproveBypassesWorkflow tests that auto_approve skips the approval step entirely.
 func TestE2EAutoApproveBypassesWorkflow(t *testing.T) {
 	env := setupTestEnv(t)
@@ -210,7 +58,7 @@ func TestE2EAutoApproveBypassesWorkflow(t *testing.T) {
 	}
 
 	text := resultText(t, responses[1])
-	if strings.Contains(text, "Approval required") {
+	if strings.Contains(text, "approval") {
 		t.Error("auto_approve should skip approval")
 	}
 	if strings.Contains(text, "secret_value_123") {
@@ -241,15 +89,13 @@ func TestE2EPolicyEnforcement(t *testing.T) {
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"echo ok","secrets":["TEST_KEY"]}}}`,
 		// Disallowed command
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"curl http://evil.com","secrets":["TEST_KEY"]}}}`,
-		// Nonexistent secret — goes to approval since no policy to auto_approve
+		// Unknown secret
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"echo test","secrets":["NOPE"]}}}`,
-		// Approve it — should fail with "not found" when it tries to resolve the secret
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-1","decision":"approve"}}}`,
 	}
 
 	responses := runServer(t, env, strings.Join(lines, "\n")+"\n")
-	if len(responses) != 5 {
-		t.Fatalf("expected 5 responses, got %d", len(responses))
+	if len(responses) != 4 {
+		t.Fatalf("expected 4 responses, got %d", len(responses))
 	}
 
 	// Allowed should succeed
@@ -266,75 +112,8 @@ func TestE2EPolicyEnforcement(t *testing.T) {
 		t.Errorf("expected allowlist error: %q", errText)
 	}
 
-	// Nonexistent secret goes to approval first
-	nonexistText := resultText(t, responses[3])
-	if !strings.Contains(nonexistText, "Approval required") {
-		t.Errorf("nonexistent secret should still hit approval flow: %q", nonexistText)
-	}
-
-	// Approving it should fail with "not found"
-	if !isError(responses[4]) {
-		t.Error("approving nonexistent secret should fail")
-	}
-	errText = resultText(t, responses[4])
-	if !strings.Contains(errText, "not found") {
-		t.Errorf("expected not found error after approval: %q", errText)
-	}
-}
-
-// TestE2EMultipleApprovals tests handling multiple pending approvals in one session.
-func TestE2EMultipleApprovals(t *testing.T) {
-	env := setupTestEnv(t)
-
-	lines := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		// Two separate exec requests that need approval
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"echo first $TEST_KEY","secrets":["TEST_KEY"]}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"vaulty_exec","arguments":{"command":"echo second $TEST_KEY","secrets":["TEST_KEY"]}}}`,
-		// List pending — should show 2
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"vaulty_pending","arguments":{}}}`,
-		// Approve the first, deny the second
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-1","decision":"approve"}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"vaulty_approve","arguments":{"approval_id":"approval-2","decision":"deny"}}}`,
-		// Pending should be empty
-		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"vaulty_pending","arguments":{}}}`,
-	}
-
-	responses := runServer(t, env, strings.Join(lines, "\n")+"\n")
-	if len(responses) != 7 {
-		t.Fatalf("expected 7 responses, got %d", len(responses))
-	}
-
-	// Both execs should require approval
-	for i, idx := range []int{1, 2} {
-		text := resultText(t, responses[idx])
-		if !strings.Contains(text, "Approval required") {
-			t.Errorf("exec %d should require approval: %q", i+1, text)
-		}
-	}
-
-	// Pending should show 2 approvals
-	pendingText := resultText(t, responses[3])
-	if !strings.Contains(pendingText, "approval-1") || !strings.Contains(pendingText, "approval-2") {
-		t.Errorf("pending should list both approvals: %q", pendingText)
-	}
-
-	// First approved — should contain redacted output
-	approvedText := resultText(t, responses[4])
-	if !strings.Contains(approvedText, "[VAULTY:TEST_KEY]") {
-		t.Errorf("approved exec should have redacted output: %q", approvedText)
-	}
-
-	// Second denied
-	deniedText := resultText(t, responses[5])
-	if !strings.Contains(deniedText, "Denied") {
-		t.Errorf("denied exec should show denial: %q", deniedText)
-	}
-
-	// No more pending
-	finalPending := resultText(t, responses[6])
-	if !strings.Contains(finalPending, "No pending") {
-		t.Errorf("should have no pending approvals: %q", finalPending)
+	if !isError(responses[3]) || !strings.Contains(resultText(t, responses[3]), "no policy") {
+		t.Errorf("a secret with no policy should be refused: %q", resultText(t, responses[3]))
 	}
 }
 
@@ -473,8 +252,7 @@ func TestE2ERedactionCoversAllEncodings(t *testing.T) {
 	env := setupTestEnv(t)
 
 	env.handler.config.Secrets["TEST_KEY"] = policy.SecretPolicy{
-		AllowedCommands: []string{"echo", "printf"},
-		AutoApprove:     true,
+		AutoApprove: true, // no limits, so pipes work
 	}
 
 	lines := []string{
@@ -503,6 +281,9 @@ func TestE2ERedactionCoversAllEncodings(t *testing.T) {
 	b64Text := resultText(t, responses[2])
 	if strings.Contains(b64Text, "secret_value_123") {
 		t.Error("base64 echo should not contain raw secret value")
+	}
+	if !strings.Contains(b64Text, "[VAULTY:TEST_KEY:b64]") {
+		t.Errorf("base64 of the value and a newline should be redacted: %q", b64Text)
 	}
 }
 

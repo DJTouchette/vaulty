@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/djtouchette/vaulty/internal/framework"
+	"github.com/djtouchette/vaulty/internal/fsutil"
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/spf13/cobra"
 )
@@ -68,7 +69,7 @@ The master key is read from RAILS_MASTER_KEY env var or config/master.key.`,
 				return err
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -78,11 +79,13 @@ The master key is read from RAILS_MASTER_KEY env var or config/master.key.`,
 				h.Vault.Set(key, val)
 			}
 
-			if err := h.Vault.Save(cfg.Vault.Path, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
 
+			h.syncDaemon(cfg)
 			fmt.Printf("Imported %d secrets from Rails credentials.\n", len(secrets))
+			noteMissingPolicies(cfg, h.Vault.List())
 			return nil
 		},
 	}
@@ -93,6 +96,7 @@ The master key is read from RAILS_MASTER_KEY env var or config/master.key.`,
 
 func newExportRailsCmd() *cobra.Command {
 	var outFile string
+	var reveal bool
 
 	cmd := &cobra.Command{
 		Use:   "export-rails",
@@ -107,7 +111,7 @@ For example: AWS_ACCESS_KEY_ID becomes aws.access_key_id.`,
 				return err
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -126,18 +130,22 @@ For example: AWS_ACCESS_KEY_ID becomes aws.access_key_id.`,
 			}
 
 			if outFile != "" {
-				if err := os.WriteFile(outFile, data, 0600); err != nil {
+				if err := fsutil.WriteSecretFile(outFile, data); err != nil {
 					return fmt.Errorf("writing %s: %w", outFile, err)
 				}
 				fmt.Printf("Exported %d secrets to %s.\n", len(secrets), outFile)
 				return nil
 			}
 
+			if !reveal {
+				return errNeedsReveal
+			}
 			os.Stdout.Write(data)
 			return nil
 		},
 	}
 
+	cmd.Flags().BoolVar(&reveal, "reveal", false, revealUsage)
 	cmd.Flags().StringVar(&outFile, "out", "", "output file (default: stdout)")
 	return cmd
 }

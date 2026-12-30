@@ -108,6 +108,7 @@ func (r *ResourceHandler) readAudit() (string, error) {
 	// Read all lines, keep last 50
 	var lines []string
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(nil, 4<<20) // a logged command can be long
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/djtouchette/vaulty/internal/fsutil"
 	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/yaml.v3"
 )
@@ -25,9 +26,9 @@ type BackendConfig struct {
 
 // Config represents the parsed vaulty.toml or vaulty.yaml file.
 type Config struct {
-	Vault    VaultConfig                `toml:"vault" yaml:"vault"`
-	Backends map[string]BackendConfig   `toml:"backends,omitempty" yaml:"backends,omitempty"`
-	Secrets  map[string]SecretPolicy    `toml:"secrets" yaml:"secrets"`
+	Vault    VaultConfig              `toml:"vault" yaml:"vault"`
+	Backends map[string]BackendConfig `toml:"backends,omitempty" yaml:"backends,omitempty"`
+	Secrets  map[string]SecretPolicy  `toml:"secrets" yaml:"secrets"`
 
 	// path tracks where this config was loaded from / should be written to
 	path string
@@ -171,7 +172,11 @@ func (c *Config) writeTo(path string) error {
 		}
 	}
 
-	if err := os.WriteFile(path, data, 0644); err != nil {
+	perm := os.FileMode(0644)
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := fsutil.WriteFileAtomic(path, data, perm); err != nil {
 		return fmt.Errorf("writing config: %w", err)
 	}
 	return nil

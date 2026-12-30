@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"filippo.io/age"
+
+	"github.com/djtouchette/vaulty/internal/fsutil"
 )
 
 const recipientsFileName = "recipients"
@@ -124,11 +126,57 @@ func RemoveRecipient(vaultPath string, pubkey string) error {
 	}
 
 	content := strings.Join(remaining, "\n") + "\n"
-	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+	if err := fsutil.WriteSecretFile(path, []byte(content)); err != nil {
 		return fmt.Errorf("writing recipients file: %w", err)
 	}
 
 	return nil
+}
+
+// ChangeRecipients applies change to the recipients list and then save, which
+// re-encrypts the vault for the new list. If either fails the old list is put
+// back, so the list always says who the vault file is encrypted for.
+func ChangeRecipients(vaultPath string, change, save func() error) error {
+	path := recipientsFile(vaultPath)
+	before, readErr := os.ReadFile(path)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return fmt.Errorf("reading recipients: %w", readErr)
+	}
+	err := change()
+	if err == nil {
+		err = save()
+	}
+	if err == nil {
+		return nil
+	}
+	var undoErr error
+	if readErr != nil {
+		undoErr = os.Remove(path)
+		if os.IsNotExist(undoErr) {
+			undoErr = nil
+		}
+	} else {
+		undoErr = fsutil.WriteSecretFile(path, before)
+	}
+	if undoErr != nil {
+		return fmt.Errorf("%w (and restoring the recipients list failed: %v)", err, undoErr)
+	}
+	return err
+}
+
+// CanOpen reports whether the identity file could open a vault encrypted for
+// the current recipients.
+func CanOpen(vaultPath, identityFile string) error {
+	recipients, err := LoadRecipients(vaultPath)
+	if err != nil {
+		return err
+	}
+	sealed, err := EncryptMulti("", recipients, []byte("probe"))
+	if err != nil {
+		return err
+	}
+	_, err = DecryptWithIdentity(identityFile, sealed)
+	return err
 }
 
 // LoadRecipients parses the recipients file and returns age.Recipient values.

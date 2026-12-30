@@ -2,13 +2,24 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 )
 
-const protocolVersion = "2024-11-05"
+// protocolVersion is offered to a client that asks for one we do not know.
+const protocolVersion = "2025-11-25"
+
+// protocolVersions are the versions the server speaks. The value says whether
+// the version lets a server ask the user a question (elicitation).
+var protocolVersions = map[string]bool{
+	"2024-11-05": false,
+	"2025-03-26": false,
+	"2025-06-18": true,
+	"2025-11-25": true,
+}
 
 // JSONRPCRequest is a JSON-RPC 2.0 request.
 type JSONRPCRequest struct {
@@ -38,52 +49,85 @@ type Server struct {
 	resources *ResourceHandler
 	reader    io.Reader
 	writer    io.Writer
+
+	lines   chan []byte // messages from the client, in order
+	pending [][]byte    // messages set aside while waiting for the user
+	canAsk  bool        // the client can put a question to the user
+	askID   int
+	current any // ID of the request being handled
 }
 
 // NewServer creates a new MCP server.
 func NewServer(handler *Handler, resources *ResourceHandler, reader io.Reader, writer io.Writer) *Server {
-	return &Server{
+	s := &Server{
 		handler:   handler,
 		resources: resources,
 		reader:    reader,
 		writer:    writer,
 	}
+	handler.confirm = s.ask
+	return s
 }
 
 // Run reads JSON-RPC requests from stdin and writes responses to stdout.
 func (s *Server) Run() error {
-	scanner := bufio.NewScanner(s.reader)
-	// Increase buffer for large messages
-	scanner.Buffer(make([]byte, 0, 1024*1024), 1024*1024)
+	s.lines = make(chan []byte)
+	var readErr error
+	go func() {
+		defer close(s.lines)
+		r := bufio.NewReader(s.reader)
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(bytes.TrimSpace(line)) > 0 {
+				s.lines <- line
+			}
+			if err != nil {
+				if err != io.EOF {
+					readErr = err
+				}
+				return
+			}
+		}
+	}()
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
+	for {
+		if len(s.pending) > 0 {
+			line := s.pending[0]
+			s.pending = s.pending[1:]
+			s.handleLine(line)
 			continue
 		}
-
-		var req JSONRPCRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			s.writeError(nil, -32700, "parse error: "+err.Error())
-			continue
+		line, ok := <-s.lines
+		if !ok {
+			return readErr
 		}
-
-		resp := s.dispatch(req)
-		if resp != nil {
-			s.writeResponse(resp)
-		}
+		s.handleLine(line)
 	}
+}
 
-	return scanner.Err()
+func (s *Server) handleLine(line []byte) {
+	var req JSONRPCRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		s.writeError(nil, -32700, "parse error: "+err.Error())
+		return
+	}
+	// Notifications, and answers to questions nobody is waiting for any more,
+	// get no response.
+	if req.ID == nil || req.Method == "" {
+		return
+	}
+	if req.Method != "ping" {
+		s.current = req.ID
+	}
+	s.write(s.dispatch(req))
 }
 
 func (s *Server) dispatch(req JSONRPCRequest) *JSONRPCResponse {
 	switch req.Method {
 	case "initialize":
 		return s.handleInitialize(req)
-	case "notifications/initialized":
-		// Client notification, no response needed
-		return nil
+	case "ping":
+		return &JSONRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
 		return s.handleToolsList(req)
 	case "tools/call":
@@ -102,11 +146,29 @@ func (s *Server) dispatch(req JSONRPCRequest) *JSONRPCResponse {
 }
 
 func (s *Server) handleInitialize(req JSONRPCRequest) *JSONRPCResponse {
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		Capabilities    struct {
+			Elicitation map[string]json.RawMessage `json:"elicitation"`
+		} `json:"capabilities"`
+	}
+	json.Unmarshal(req.Params, &params) // what is missing or malformed counts as not offered
+	version := params.ProtocolVersion
+	elicits, known := protocolVersions[version]
+	if !known {
+		version, elicits = protocolVersion, protocolVersions[protocolVersion]
+	}
+	// An empty capability means forms. A client offering only other modes
+	// cannot show one.
+	caps := params.Capabilities.Elicitation
+	_, form := caps["form"]
+	s.canAsk = elicits && caps != nil && (form || len(caps) == 0)
+
 	return &JSONRPCResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Result: map[string]any{
-			"protocolVersion": protocolVersion,
+			"protocolVersion": version,
 			"capabilities": map[string]any{
 				"tools":     map[string]any{},
 				"resources": map[string]any{},
@@ -224,17 +286,17 @@ func (s *Server) handleResourcesRead(req JSONRPCRequest) *JSONRPCResponse {
 	}
 }
 
-func (s *Server) writeResponse(resp *JSONRPCResponse) {
-	data, err := json.Marshal(resp)
+func (s *Server) write(msg any) {
+	data, err := json.Marshal(msg)
 	if err != nil {
-		log.Printf("error marshaling response: %v", err)
+		log.Printf("error marshaling message: %v", err)
 		return
 	}
 	fmt.Fprintf(s.writer, "%s\n", data)
 }
 
 func (s *Server) writeError(id any, code int, message string) {
-	s.writeResponse(&JSONRPCResponse{
+	s.write(&JSONRPCResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Error:   &RPCError{Code: code, Message: message},

@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 
 	"github.com/djtouchette/vaulty/internal/framework"
+	"github.com/djtouchette/vaulty/internal/fsutil"
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/spf13/cobra"
 )
@@ -14,6 +16,7 @@ func newExportDockerCmd() *cobra.Command {
 		outFile    string
 		service    string
 		secretsDir string
+		reveal     bool
 	)
 
 	cmd := &cobra.Command{
@@ -29,7 +32,7 @@ Use --secrets-dir to write each secret as a separate file (Docker secrets format
 				return err
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -58,22 +61,25 @@ Use --secrets-dir to write each secret as a separate file (Docker secrets format
 			}
 
 			if outFile != "" {
-				f, err := os.Create(outFile)
-				if err != nil {
-					return fmt.Errorf("creating %s: %w", outFile, err)
-				}
-				defer f.Close()
-				if err := framework.WriteComposeOverride(f, secrets, svcName); err != nil {
+				var buf bytes.Buffer
+				if err := framework.WriteComposeOverride(&buf, secrets, svcName); err != nil {
 					return err
+				}
+				if err := fsutil.WriteSecretFile(outFile, buf.Bytes()); err != nil {
+					return fmt.Errorf("writing %s: %w", outFile, err)
 				}
 				fmt.Printf("Exported %d secrets to %s.\n", len(secrets), outFile)
 				return nil
 			}
 
+			if !reveal {
+				return errNeedsReveal
+			}
 			return framework.WriteComposeOverride(os.Stdout, secrets, svcName)
 		},
 	}
 
+	cmd.Flags().BoolVar(&reveal, "reveal", false, revealUsage)
 	cmd.Flags().StringVar(&outFile, "out", "", "output file (default: stdout)")
 	cmd.Flags().StringVar(&service, "service", "", "Docker Compose service name (default: app)")
 	cmd.Flags().StringVar(&secretsDir, "secrets-dir", "", "write each secret as a file in this directory")
@@ -108,7 +114,7 @@ func newImportDockerCmd() *cobra.Command {
 				return err
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -118,11 +124,13 @@ func newImportDockerCmd() *cobra.Command {
 				h.Vault.Set(key, val)
 			}
 
-			if err := h.Vault.Save(cfg.Vault.Path, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
 
+			h.syncDaemon(cfg)
 			fmt.Printf("Imported %d environment variables from %s.\n", len(secrets), composePath)
+			noteMissingPolicies(cfg, h.Vault.List())
 			return nil
 		},
 	}

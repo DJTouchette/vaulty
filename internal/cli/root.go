@@ -24,11 +24,13 @@ func NewRootCmd(version string) *cobra.Command {
 	cmd.AddCommand(
 		newInitCmd(),
 		newSetCmd(),
+		newAllowCmd(),
 		newListCmd(),
 		newRemoveCmd(),
 		newRotateCmd(),
 		newStartCmd(),
 		newStopCmd(),
+		newReloadCmd(),
 		newProxyCmd(),
 		newExecCmd(),
 		newMCPCmd(),
@@ -47,5 +49,20 @@ func NewRootCmd(version string) *cobra.Command {
 		newExportK8sCmd(),
 	)
 
+	quietRuntimeErrors(cmd)
 	return cmd
+}
+
+// quietRuntimeErrors prints a command's usage only when it was called wrongly,
+// not when it was called correctly and failed.
+func quietRuntimeErrors(cmd *cobra.Command) {
+	if run := cmd.RunE; run != nil {
+		cmd.RunE = func(c *cobra.Command, args []string) error {
+			c.SilenceUsage = true
+			return run(c, args)
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		quietRuntimeErrors(sub)
+	}
 }

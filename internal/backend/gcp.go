@@ -77,7 +77,7 @@ func (g *GCPBackend) CmdArgsList() []string {
 func (g *GCPBackend) CmdArgsGet(name string) []string {
 	args := []string{"secrets", "versions", "access", "latest", "--secret=" + name}
 	if g.project != "" {
-		args = append(args, "--project=" + g.project)
+		args = append(args, "--project="+g.project)
 	}
 	return args
 }

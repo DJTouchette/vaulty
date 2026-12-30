@@ -7,6 +7,7 @@ import (
 	"github.com/djtouchette/vaulty/internal/audit"
 	"github.com/djtouchette/vaulty/internal/mcp"
 	"github.com/djtouchette/vaulty/internal/policy"
+	"github.com/djtouchette/vaulty/internal/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -29,6 +30,7 @@ func newMCPStartCmd() *cobra.Command {
 		Short: "Start Vaulty as an MCP server (stdio transport)",
 		Long:  "Starts Vaulty as an MCP server for direct integration with Claude Code, Cursor, etc. Communicates via JSON-RPC over stdin/stdout.",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			noPrompt = true // stdin carries the protocol
 			cfg, err := policy.LoadOrDefault("")
 			if err != nil {
 				return err
@@ -48,6 +50,14 @@ func newMCPStartCmd() *cobra.Command {
 			defer logger.Close()
 
 			handler := mcp.NewHandler(h.Vault, cfg, logger)
+			handler.ReloadFrom(vault.AbsPath(vaultPath), func() (*vault.Vault, *policy.Config, error) {
+				v, err := h.reopen()
+				if err != nil {
+					return nil, nil, err
+				}
+				cfg, err := policy.LoadOrDefault("")
+				return v, cfg, err
+			})
 			resources := mcp.NewResourceHandler(h.Vault, cfg, logger)
 			server := mcp.NewServer(handler, resources, os.Stdin, os.Stdout)
 

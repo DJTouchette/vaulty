@@ -1,11 +1,13 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/djtouchette/vaulty/internal/audit"
 	"github.com/djtouchette/vaulty/internal/executor"
@@ -16,32 +18,32 @@ import (
 
 // Handler processes MCP tool calls using the vault, config, and redactor.
 type Handler struct {
-	vault     *vault.Vault
-	config    *policy.Config
-	redactor  *proxy.Redactor
-	logger    *audit.Logger
-	approvals *ApprovalStore
+	vault    *vault.Vault
+	config   *policy.Config
+	redactor *proxy.Redactor
+	logger   *audit.Logger
+
+	// confirm asks the person at the client a yes/no question. It is nil until a
+	// server is attached.
+	confirm func(message string) (bool, error)
+
+	// refresh reopens the vault and policy after either changed on disk.
+	refresh *refresher
 }
 
 // NewHandler creates a new MCP handler.
 func NewHandler(v *vault.Vault, cfg *policy.Config, logger *audit.Logger) *Handler {
-	secrets := make(map[string]string)
-	for _, name := range v.List() {
-		val, _ := v.Get(name)
-		secrets[name] = val
-	}
-
 	return &Handler{
-		vault:     v,
-		config:    cfg,
-		redactor:  proxy.NewRedactor(secrets),
-		logger:    logger,
-		approvals: NewApprovalStore(5 * time.Minute),
+		vault:    v,
+		config:   cfg,
+		redactor: proxy.NewRedactor(v.Values()),
+		logger:   logger,
 	}
 }
 
 // HandleToolCall dispatches a tool call by name.
 func (h *Handler) HandleToolCall(name string, args json.RawMessage) (string, error) {
+	h.reloadIfChanged()
 	switch name {
 	case "vaulty_request":
 		return h.handleRequest(args)
@@ -49,10 +51,6 @@ func (h *Handler) HandleToolCall(name string, args json.RawMessage) (string, err
 		return h.handleExec(args)
 	case "vaulty_list":
 		return h.handleList()
-	case "vaulty_approve":
-		return h.handleApprove(args)
-	case "vaulty_pending":
-		return h.handleListPending()
 	case "vaulty_list_services":
 		return h.handleListServices()
 	case "vaulty_check_access":
@@ -75,60 +73,34 @@ func (h *Handler) handleRequest(args json.RawMessage) (string, error) {
 	if err := json.Unmarshal(args, &params); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
+	loggedURL := h.redactor.RedactString(params.URL)
 
-	// Policy check
 	if err := h.config.ValidateDomain(params.SecretName, params.URL); err != nil {
-		h.logger.LogDenied(params.SecretName, params.URL, err.Error())
+		h.logger.LogDenied(params.SecretName, loggedURL, err.Error())
 		return "", err
 	}
-
-	// Check if approval is needed
-	sp := h.config.GetSecretPolicy(params.SecretName)
-	if !sp.AutoApprove {
-		pa := h.approvals.Create(params.SecretName, params.URL, "proxy", args)
-		return fmt.Sprintf("Approval required: secret %q will be used for %s %s.\nApproval ID: %s\nCall vaulty_approve with {\"approval_id\": %q, \"decision\": \"approve\"} to proceed, or \"deny\" to reject.",
-			params.SecretName, params.Method, params.URL, pa.ID, pa.ID), nil
-	}
-
-	return h.executeRequest(args)
-}
-
-func (h *Handler) executeRequest(args json.RawMessage) (string, error) {
-	var params struct {
-		Method     string            `json:"method"`
-		URL        string            `json:"url"`
-		SecretName string            `json:"secret_name"`
-		Headers    map[string]string `json:"headers"`
-		Body       string            `json:"body"`
-	}
-	if err := json.Unmarshal(args, &params); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
-	}
-
 	secretValue, ok := h.vault.Get(params.SecretName)
 	if !ok {
 		return "", fmt.Errorf("secret %q not found", params.SecretName)
 	}
-
-	sp := h.config.GetSecretPolicy(params.SecretName)
-	mode := proxy.InjectMode(sp.InjectAs)
-
-	result, err := proxy.DoRequest(params.Method, params.URL, params.Headers, params.Body, secretValue, mode, sp.HeaderName, h.redactor)
-	if err != nil {
+	if err := h.approve([]string{params.SecretName}, params.Method+" "+loggedURL); err != nil {
 		return "", err
 	}
 
-	h.logger.LogProxy(params.SecretName, params.Method, params.URL, result.StatusCode)
+	sp := h.config.GetSecretPolicy(params.SecretName)
+	result, err := proxy.DoRequest(params.Method, params.URL, params.Headers, params.Body, secretValue, proxy.InjectMode(sp.InjectAs), sp.HeaderName, h.redactor)
+	if err != nil {
+		return "", err
+	}
+	h.logger.LogProxy(params.SecretName, params.Method, loggedURL, result.StatusCode)
 
-	// Format response for the agent
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "HTTP %d\n", result.StatusCode)
-	for k, v := range result.Headers {
-		fmt.Fprintf(&sb, "%s: %s\n", k, v)
+	for _, k := range slices.Sorted(maps.Keys(result.Headers)) {
+		fmt.Fprintf(&sb, "%s: %s\n", k, result.Headers[k])
 	}
 	sb.WriteString("\n")
 	sb.WriteString(result.Body)
-
 	return sb.String(), nil
 }
 
@@ -141,74 +113,73 @@ func (h *Handler) handleExec(args json.RawMessage) (string, error) {
 	if err := json.Unmarshal(args, &params); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
-
-	// Validate all secrets before creating approval
-	for _, name := range params.Secrets {
-		if err := h.config.ValidateCommand(name, params.Command); err != nil {
-			h.logger.LogDenied(name, params.Command, err.Error())
-			return "", err
-		}
+	if strings.TrimSpace(params.Command) == "" {
+		return "", fmt.Errorf("command is required")
 	}
-
-	// Check if approval is needed for any secret
-	needsApproval := false
-	for _, name := range params.Secrets {
-		sp := h.config.GetSecretPolicy(name)
-		if !sp.AutoApprove {
-			needsApproval = true
-			break
-		}
+	if len(params.Secrets) == 0 {
+		return "", fmt.Errorf("at least one secret is required")
 	}
+	logged := h.redactor.RedactString(params.Command)
 
-	if needsApproval {
-		secretNames := strings.Join(params.Secrets, ", ")
-		pa := h.approvals.Create(secretNames, params.Command, "exec", args)
-		return fmt.Sprintf("Approval required: secrets [%s] will be injected for command %q.\nApproval ID: %s\nCall vaulty_approve with {\"approval_id\": %q, \"decision\": \"approve\"} to proceed, or \"deny\" to reject.",
-			secretNames, params.Command, pa.ID, pa.ID), nil
+	names := h.config.ExpandSecrets(params.Secrets)
+	argv, denied, err := h.config.PlanCommand(names, policy.Command{Line: params.Command})
+	if err != nil {
+		h.logger.LogDenied(denied, logged, err.Error())
+		return "", err
 	}
-
-	return h.executeExec(args)
-}
-
-func (h *Handler) executeExec(args json.RawMessage) (string, error) {
-	var params struct {
-		Command    string   `json:"command"`
-		Secrets    []string `json:"secrets"`
-		WorkingDir string   `json:"working_dir"`
-	}
-	if err := json.Unmarshal(args, &params); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
-	}
-
-	// Resolve secrets
-	secretMap := make(map[string]string)
-	for _, name := range params.Secrets {
+	secrets := make(map[string]string, len(names))
+	for _, name := range names {
 		val, ok := h.vault.Get(name)
 		if !ok {
 			return "", fmt.Errorf("secret %q not found", name)
 		}
-		secretMap[name] = val
+		secrets[name] = val
 	}
-
-	result, err := executor.Run(params.Command, secretMap, params.WorkingDir, h.redactor)
-	if err != nil {
+	if err := h.approve(names, logged); err != nil {
 		return "", err
 	}
 
-	for _, name := range params.Secrets {
-		h.logger.LogExec(name, params.Command, result.ExitCode)
+	result, err := executor.Run(context.Background(), executor.Spec{
+		Line: params.Command, Argv: argv, Secrets: secrets, WorkDir: params.WorkingDir,
+	}, h.redactor)
+	if err != nil {
+		return "", err
+	}
+	for _, name := range names {
+		h.logger.LogExec(name, logged, result.ExitCode)
 	}
 
 	var sb strings.Builder
-	if result.Stdout != "" {
-		sb.WriteString(result.Stdout)
-	}
+	sb.WriteString(result.Stdout)
 	if result.Stderr != "" {
 		fmt.Fprintf(&sb, "\n[stderr]\n%s", result.Stderr)
 	}
 	fmt.Fprintf(&sb, "\n[exit code: %d]", result.ExitCode)
-
 	return sb.String(), nil
+}
+
+// approve asks the person at the client before a secret is used, unless every
+// secret involved has auto_approve. The question goes from the server to the
+// client's own prompt, so the agent neither sees nor answers it.
+func (h *Handler) approve(names []string, action string) error {
+	if !slices.ContainsFunc(names, func(n string) bool { return !h.config.GetSecretPolicy(n).AutoApprove }) {
+		return nil
+	}
+	list := strings.Join(names, ", ")
+	if h.confirm == nil {
+		return errCannotAsk
+	}
+	ok, err := h.confirm(fmt.Sprintf("Allow the agent to use %s for this?\n\n%s", list, action))
+	if err != nil {
+		h.logger.LogDenied(list, action, err.Error())
+		return err
+	}
+	if !ok {
+		h.logger.LogApproval(list, action, "denied")
+		return fmt.Errorf("the user declined this use of %s; do not retry it without asking them", list)
+	}
+	h.logger.LogApproval(list, action, "approved")
+	return nil
 }
 
 func (h *Handler) handleList() (string, error) {
@@ -233,68 +204,6 @@ func (h *Handler) handleList() (string, error) {
 		sb.WriteString("\n")
 	}
 
-	return sb.String(), nil
-}
-
-func (h *Handler) handleApprove(args json.RawMessage) (string, error) {
-	var params struct {
-		ApprovalID string `json:"approval_id"`
-		Decision   string `json:"decision"`
-	}
-	if err := json.Unmarshal(args, &params); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
-	}
-
-	if params.ApprovalID == "" {
-		return "", fmt.Errorf("approval_id is required")
-	}
-	if params.Decision != "approve" && params.Decision != "deny" {
-		return "", fmt.Errorf("decision must be \"approve\" or \"deny\"")
-	}
-
-	pa, ok := h.approvals.Get(params.ApprovalID)
-	if !ok {
-		return "", fmt.Errorf("approval %q not found", params.ApprovalID)
-	}
-
-	if params.Decision == "deny" {
-		if err := h.approvals.Deny(params.ApprovalID); err != nil {
-			return "", err
-		}
-		h.logger.LogApproval(pa.SecretName, pa.Target, "denied")
-		return fmt.Sprintf("Denied: %s access to %s via %s.", pa.SecretName, pa.Target, pa.Action), nil
-	}
-
-	if err := h.approvals.Approve(params.ApprovalID); err != nil {
-		return "", err
-	}
-	h.logger.LogApproval(pa.SecretName, pa.Target, "approved")
-
-	// Execute the original action
-	switch pa.Action {
-	case "proxy":
-		return h.executeRequest(pa.Args)
-	case "exec":
-		return h.executeExec(pa.Args)
-	default:
-		return "", fmt.Errorf("unknown action: %s", pa.Action)
-	}
-}
-
-func (h *Handler) handleListPending() (string, error) {
-	h.approvals.Cleanup()
-	pending := h.approvals.ListPending()
-
-	if len(pending) == 0 {
-		return "No pending approvals.", nil
-	}
-
-	var sb strings.Builder
-	for _, pa := range pending {
-		fmt.Fprintf(&sb, "- %s: %s %s (%s) — expires %s\n",
-			pa.ID, pa.Action, pa.Target, pa.SecretName,
-			pa.ExpiresAt.Format("15:04:05"))
-	}
 	return sb.String(), nil
 }
 
@@ -348,18 +257,14 @@ func (h *Handler) handleCheckAccess(args json.RawMessage) (string, error) {
 	host := parsed.Hostname()
 
 	var matches []string
-	for name, sp := range h.config.Secrets {
-		if len(sp.AllowedDomains) == 0 {
-			// Wildcard: no restrictions means it can access any domain
-			matches = append(matches, name+" (wildcard — all domains)")
+	for _, name := range h.vault.List() {
+		if h.config.ValidateDomain(name, params.URL) != nil {
 			continue
 		}
-		for _, domain := range sp.AllowedDomains {
-			if strings.EqualFold(host, domain) {
-				matches = append(matches, name)
-				break
-			}
+		if len(h.config.GetSecretPolicy(name).AllowedDomains) == 0 {
+			name += " (no limits set)"
 		}
+		matches = append(matches, name)
 	}
 
 	if len(matches) == 0 {

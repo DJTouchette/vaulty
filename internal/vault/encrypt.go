@@ -16,8 +16,10 @@ func Encrypt(passphrase string, plaintext []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating scrypt recipient: %w", err)
 	}
-	// Use a lower work factor for faster UX (still secure for local-only vault)
-	recipient.SetWorkFactor(15)
+	// One step below age's default of 18: about 0.4 seconds per guess for
+	// someone holding a copy of the file, and per command for the owner. Vaults
+	// written with the older 15 still open, and move to this on the next save.
+	recipient.SetWorkFactor(17)
 
 	var buf bytes.Buffer
 	armorWriter := armor.NewWriter(&buf)

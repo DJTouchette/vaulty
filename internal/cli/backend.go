@@ -151,7 +151,7 @@ func newBackendPullCmd() *cobra.Command {
 				vaultName = asName
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -159,7 +159,7 @@ func newBackendPullCmd() *cobra.Command {
 
 			h.Vault.Set(vaultName, value)
 
-			if err := h.Vault.Save(cfg.Vault.Path, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
 
@@ -170,6 +170,8 @@ func newBackendPullCmd() *cobra.Command {
 			if err := cfg.Write(); err != nil {
 				return fmt.Errorf("writing config: %w", err)
 			}
+
+			h.syncDaemon(cfg)
 
 			fmt.Printf("Secret %q pulled from %s and stored as %q.\n", secretName, backendName, vaultName)
 			return nil

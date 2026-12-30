@@ -14,3 +14,5 @@ func StartSocketListener(socketPath string, handler http.Handler) (net.Listener,
 	log.Println("Unix sockets are not available on Windows; using HTTP-only mode")
 	return nil, nil, nil
 }
+
+func ownSocket(string) bool { return true }

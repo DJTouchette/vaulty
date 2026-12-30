@@ -6,7 +6,6 @@ import (
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/djtouchette/vaulty/internal/vault"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 func newKeychainCmd() *cobra.Command {
@@ -34,24 +33,22 @@ func newKeychainSaveCmd() *cobra.Command {
 				return err
 			}
 
-			fmt.Print("Passphrase: ")
-			pass, err := term.ReadPassword(0)
-			fmt.Println()
+			pass, err := promptSecret("Passphrase: ")
 			if err != nil {
 				return fmt.Errorf("reading passphrase: %w", err)
 			}
 
 			// Verify the passphrase is correct by opening the vault
-			v, err := vault.Open(cfg.Vault.Path, string(pass))
+			v, err := vault.Open(resolveVaultPath(cfg.Vault.Path), pass)
 			if err != nil {
 				return err
 			}
 			v.Zero()
 
 			service := vault.DefaultService()
-			account := vault.KeyringAccount(cfg.Vault.Path)
+			account := vault.KeyringAccount(resolveVaultPath(cfg.Vault.Path))
 
-			if err := vault.SavePassphrase(service, account, string(pass)); err != nil {
+			if err := vault.SavePassphrase(service, account, pass); err != nil {
 				return fmt.Errorf("saving to keychain: %w", err)
 			}
 
@@ -72,7 +69,7 @@ func newKeychainDeleteCmd() *cobra.Command {
 			}
 
 			service := vault.DefaultService()
-			account := vault.KeyringAccount(cfg.Vault.Path)
+			account := vault.KeyringAccount(resolveVaultPath(cfg.Vault.Path))
 
 			if err := vault.DeletePassphrase(service, account); err != nil {
 				return fmt.Errorf("removing from keychain: %w", err)
@@ -95,7 +92,7 @@ func newKeychainStatusCmd() *cobra.Command {
 			}
 
 			service := vault.DefaultService()
-			account := vault.KeyringAccount(cfg.Vault.Path)
+			account := vault.KeyringAccount(resolveVaultPath(cfg.Vault.Path))
 
 			if vault.HasPassphrase(service, account) {
 				fmt.Println("Passphrase is stored in the OS keychain.")

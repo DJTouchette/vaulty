@@ -15,9 +15,12 @@ import (
 type Client struct {
 	httpClient *http.Client
 	baseURL    string
+	token      string
 }
 
-// NewSocketClient creates a client that connects via Unix socket.
+// NewSocketClient creates a client that connects via Unix socket. There is no
+// overall timeout: a command may legitimately run for hours, and the daemon
+// limits requests itself.
 func NewSocketClient(socketPath string) *Client {
 	return &Client{
 		httpClient: &http.Client{
@@ -26,7 +29,6 @@ func NewSocketClient(socketPath string) *Client {
 					return net.DialTimeout("unix", socketPath, 5*time.Second)
 				},
 			},
-			Timeout: 60 * time.Second,
 		},
 		baseURL: "http://vaulty",
 	}
@@ -35,17 +37,16 @@ func NewSocketClient(socketPath string) *Client {
 // NewHTTPClient creates a client that connects via localhost HTTP.
 func NewHTTPClient(port int) *Client {
 	return &Client{
-		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
-		},
-		baseURL: fmt.Sprintf("http://127.0.0.1:%d", port),
+		httpClient: &http.Client{},
+		baseURL:    fmt.Sprintf("http://127.0.0.1:%d", port),
+		token:      readToken(),
 	}
 }
 
 // NewClient tries to connect via socket first, falls back to HTTP.
 func NewClient(socketPath string, httpPort int) *Client {
 	// Try socket first
-	if socketPath != "" {
+	if socketPath != "" && ownSocket(socketPath) {
 		conn, err := net.DialTimeout("unix", socketPath, 1*time.Second)
 		if err == nil {
 			conn.Close()
@@ -69,10 +70,13 @@ func (c *Client) Send(req Request) (*Response, error) {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	}
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("daemon not running or unreachable: %w", err)
+		return nil, fmt.Errorf("daemon not running or unreachable (start it with 'vaulty start'): %w", err)
 	}
 	defer httpResp.Body.Close()
 

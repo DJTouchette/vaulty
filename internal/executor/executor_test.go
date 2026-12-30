@@ -1,10 +1,13 @@
 package executor
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djtouchette/vaulty/internal/proxy"
 )
@@ -21,7 +24,7 @@ func echoEnvCmd(varName string) string {
 func TestRunSimpleCommand(t *testing.T) {
 	redactor := proxy.NewRedactor(map[string]string{})
 
-	result, err := Run("echo hello", nil, "", redactor)
+	result, err := Run(context.Background(), Spec{Line: "echo hello", Secrets: nil, WorkDir: ""}, redactor)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -41,7 +44,7 @@ func TestRunWithSecretInjection(t *testing.T) {
 	}
 	redactor := proxy.NewRedactor(secrets)
 
-	result, err := Run(echoEnvCmd("MY_SECRET"), secrets, "", redactor)
+	result, err := Run(context.Background(), Spec{Line: echoEnvCmd("MY_SECRET"), Secrets: secrets, WorkDir: ""}, redactor)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -63,7 +66,7 @@ func TestRunWithNonZeroExit(t *testing.T) {
 		cmd = "exit /b 42"
 	}
 
-	result, err := Run(cmd, nil, "", redactor)
+	result, err := Run(context.Background(), Spec{Line: cmd, Secrets: nil, WorkDir: ""}, redactor)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -84,7 +87,7 @@ func TestRunStderrRedaction(t *testing.T) {
 		cmd = "echo p@ssw0rd 1>&2"
 	}
 
-	result, err := Run(cmd, secrets, "", redactor)
+	result, err := Run(context.Background(), Spec{Line: cmd, Secrets: secrets, WorkDir: ""}, redactor)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -108,7 +111,7 @@ func TestRunWithWorkDir(t *testing.T) {
 		cmd = "cd"
 	}
 
-	result, err := Run(cmd, nil, tmpDir, redactor)
+	result, err := Run(context.Background(), Spec{Line: cmd, Secrets: nil, WorkDir: tmpDir}, redactor)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -119,5 +122,40 @@ func TestRunWithWorkDir(t *testing.T) {
 
 	if got != want {
 		t.Errorf("stdout = %q, want %s", got, want)
+	}
+}
+
+// A command must not be able to read what unlocks the whole vault.
+func TestRunHidesVaultCredentials(t *testing.T) {
+	t.Setenv("VAULTY_PASSPHRASE", "master-passphrase")
+	t.Setenv("VAULTY_IDENTITY", "/keys/me.txt")
+	list := "env"
+	if runtime.GOOS == "windows" {
+		list = "set"
+	}
+	result, err := Run(context.Background(), Spec{Line: list}, proxy.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leaked := range []string{"master-passphrase", "/keys/me.txt"} {
+		if strings.Contains(result.Stdout, leaked) {
+			t.Errorf("the command can see %s", leaked)
+		}
+	}
+}
+
+func TestRunStopsChildrenWhenCancelled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses Unix shell syntax")
+	}
+	marker := filepath.Join(t.TempDir(), "still-running")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := Run(ctx, Spec{Line: "(sleep 1; touch " + marker + ") & wait"}, proxy.NewRedactor()); err == nil {
+		t.Fatal("expected an error for a cancelled command")
+	}
+	time.Sleep(1200 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a child process outlived the cancelled command")
 	}
 }

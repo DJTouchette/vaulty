@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 
 	"github.com/djtouchette/vaulty/internal/framework"
+	"github.com/djtouchette/vaulty/internal/fsutil"
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/spf13/cobra"
 )
@@ -37,7 +39,7 @@ func newImportK8sCmd() *cobra.Command {
 				return err
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -47,11 +49,13 @@ func newImportK8sCmd() *cobra.Command {
 				h.Vault.Set(key, val)
 			}
 
-			if err := h.Vault.Save(cfg.Vault.Path, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
 
+			h.syncDaemon(cfg)
 			fmt.Printf("Imported %d secrets from %s.\n", len(secrets), manifestPath)
+			noteMissingPolicies(cfg, h.Vault.List())
 			return nil
 		},
 	}
@@ -64,6 +68,7 @@ func newExportK8sCmd() *cobra.Command {
 		name      string
 		namespace string
 		outFile   string
+		reveal    bool
 	)
 
 	cmd := &cobra.Command{
@@ -79,7 +84,7 @@ func newExportK8sCmd() *cobra.Command {
 				return err
 			}
 
-			h, err := openVault(cfg.Vault.Path)
+			h, err := openVault(resolveVaultPath(cfg.Vault.Path))
 			if err != nil {
 				return err
 			}
@@ -93,24 +98,27 @@ func newExportK8sCmd() *cobra.Command {
 			}
 
 			if outFile != "" {
-				f, err := os.Create(outFile)
-				if err != nil {
-					return fmt.Errorf("creating %s: %w", outFile, err)
-				}
-				defer f.Close()
-				if err := framework.WriteK8sSecret(f, name, namespace, secrets); err != nil {
+				var buf bytes.Buffer
+				if err := framework.WriteK8sSecret(&buf, name, namespace, secrets); err != nil {
 					return err
+				}
+				if err := fsutil.WriteSecretFile(outFile, buf.Bytes()); err != nil {
+					return fmt.Errorf("writing %s: %w", outFile, err)
 				}
 				fmt.Printf("Exported %d secrets to %s.\n", len(secrets), outFile)
 				return nil
 			}
 
+			if !reveal {
+				return errNeedsReveal
+			}
 			return framework.WriteK8sSecret(os.Stdout, name, namespace, secrets)
 		},
 	}
 
 	cmd.Flags().StringVar(&name, "name", "", "Kubernetes Secret name (required)")
 	cmd.Flags().StringVar(&namespace, "namespace", "", "Kubernetes namespace")
+	cmd.Flags().BoolVar(&reveal, "reveal", false, revealUsage)
 	cmd.Flags().StringVar(&outFile, "out", "", "output file (default: stdout)")
 	return cmd
 }

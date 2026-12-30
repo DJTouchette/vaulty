@@ -12,14 +12,14 @@ import (
 // Entry represents a single audit log entry.
 type Entry struct {
 	Timestamp string `json:"ts"`
-	Action    string `json:"action"`            // proxy, exec, denied
+	Action    string `json:"action"` // proxy, exec, denied
 	Secret    string `json:"secret"`
-	Target    string `json:"target,omitempty"`   // URL for proxy
-	Method    string `json:"method,omitempty"`   // HTTP method
-	Status    int    `json:"status,omitempty"`   // HTTP status code
-	Command   string `json:"command,omitempty"`  // for exec
+	Target    string `json:"target,omitempty"`  // URL for proxy
+	Method    string `json:"method,omitempty"`  // HTTP method
+	Status    int    `json:"status,omitempty"`  // HTTP status code
+	Command   string `json:"command,omitempty"` // for exec
 	ExitCode  *int   `json:"exit_code,omitempty"`
-	Reason    string `json:"reason,omitempty"`   // for denied
+	Reason    string `json:"reason,omitempty"` // for denied
 }
 
 // Logger writes append-only audit log entries.

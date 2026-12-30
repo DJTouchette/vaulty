@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/djtouchette/vaulty/internal/vault"
@@ -18,16 +19,21 @@ func promptNewPassphrase() (string, error) {
 	if pass := os.Getenv("VAULTY_PASSPHRASE"); pass != "" {
 		return pass, nil
 	}
-	fmt.Print("Set your passphrase: ")
-	raw, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
+	pass, err := promptSecret("Set your passphrase: ")
 	if err != nil {
 		return "", fmt.Errorf("reading passphrase: %w", err)
 	}
-	if len(raw) == 0 {
+	if pass == "" {
 		return "", fmt.Errorf("passphrase cannot be empty")
 	}
-	return string(raw), nil
+	again, err := promptSecret("Repeat it: ")
+	if err != nil {
+		return "", fmt.Errorf("reading passphrase: %w", err)
+	}
+	if again != pass {
+		return "", fmt.Errorf("the passphrases do not match")
+	}
+	return pass, nil
 }
 
 func newInitCmd() *cobra.Command {
@@ -58,6 +64,9 @@ func newInitCmd() *cobra.Command {
 				return err
 			}
 
+			if err := backUpVault(path); err != nil {
+				return err
+			}
 			if err := vault.Create(path, pass); err != nil {
 				return err
 			}
@@ -91,6 +100,9 @@ func initLocal(force bool) error {
 		return err
 	}
 
+	if err := backUpVault(vaultPath); err != nil {
+		return err
+	}
 	if err := vault.Create(vaultPath, pass); err != nil {
 		return err
 	}
@@ -110,6 +122,9 @@ func initLocal(force bool) error {
 
 // offerKeychainSave prompts the user to save the passphrase to the OS keychain.
 func offerKeychainSave(vaultPath, passphrase string) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return
+	}
 	fmt.Print("Save passphrase to OS keychain? (y/N): ")
 	reader := bufio.NewReader(os.Stdin)
 	answer, _ := reader.ReadString('\n')
@@ -124,4 +139,19 @@ func offerKeychainSave(vaultPath, passphrase string) {
 		return
 	}
 	fmt.Println("Passphrase saved to OS keychain.")
+}
+
+// backUpVault moves an existing vault aside, so --force cannot destroy the only
+// copy of its secrets.
+func backUpVault(path string) error {
+	if !vault.Exists(path) {
+		return nil
+	}
+	path = vault.AbsPath(path)
+	backup := path + ".bak-" + time.Now().Format("20060102-150405")
+	if err := os.Rename(path, backup); err != nil {
+		return fmt.Errorf("backing up the existing vault: %w", err)
+	}
+	fmt.Printf("The existing vault was kept as %s\n", backup)
+	return nil
 }

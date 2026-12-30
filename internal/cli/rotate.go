@@ -5,7 +5,6 @@ import (
 
 	"github.com/djtouchette/vaulty/internal/policy"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 func newRotateCmd() *cobra.Command {
@@ -32,24 +31,17 @@ func newRotateCmd() *cobra.Command {
 				return fmt.Errorf("secret %s not found", name)
 			}
 
-			// Prompt for new secret value
-			fmt.Print("New value: ")
-			raw, err := term.ReadPassword(0)
-			fmt.Println()
+			newValue, err := readSecretValue("New value: ")
 			if err != nil {
-				return fmt.Errorf("reading value: %w", err)
-			}
-
-			newValue := string(raw)
-			if newValue == "" {
-				return fmt.Errorf("secret value cannot be empty")
+				return err
 			}
 
 			h.Vault.Set(name, newValue)
 
-			if err := h.Vault.Save(vaultPath, h.Passphrase); err != nil {
+			if err := h.save(); err != nil {
 				return err
 			}
+			h.syncDaemon(cfg)
 
 			fmt.Printf("Secret %s rotated.\n", name)
 			return nil

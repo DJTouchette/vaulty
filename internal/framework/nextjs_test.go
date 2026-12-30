@@ -25,10 +25,10 @@ func TestIsPublicEnvVar(t *testing.T) {
 
 func TestClassifyNextJSEnv(t *testing.T) {
 	secrets := map[string]string{
-		"NEXT_PUBLIC_API_URL":    "https://api.example.com",
+		"NEXT_PUBLIC_API_URL":   "https://api.example.com",
 		"NEXT_PUBLIC_SITE_NAME": "My Site",
-		"DATABASE_URL":           "postgres://localhost/db",
-		"SECRET_KEY":             "abc123",
+		"DATABASE_URL":          "postgres://localhost/db",
+		"SECRET_KEY":            "abc123",
 	}
 
 	public, private := ClassifyNextJSEnv(secrets)

@@ -51,6 +51,7 @@ func newProxyCmd() *cobra.Command {
 				Secret:  secret,
 				Headers: headerMap,
 				Body:    body,
+				Vault:   vaultName,
 			})
 			if err != nil {
 				return err
