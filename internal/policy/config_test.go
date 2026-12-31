@@ -172,6 +172,10 @@ type = "1password"
 op_vault = "Engineering"
 ttl = "15m"
 
+[backends.azure]
+type = "azure-key-vault"
+azure_vault = "my-vault"
+
 [secrets.API_KEY]
 allowed_domains = ["api.example.com"]
 inject_as = "bearer"
@@ -184,8 +188,8 @@ backend = "aws-prod"
 		t.Fatalf("LoadOrDefault: %v", err)
 	}
 
-	if len(cfg.Backends) != 4 {
-		t.Fatalf("expected 4 backends, got %d", len(cfg.Backends))
+	if len(cfg.Backends) != 5 {
+		t.Fatalf("expected 5 backends, got %d", len(cfg.Backends))
 	}
 
 	aws := cfg.Backends["aws-prod"]
@@ -221,6 +225,11 @@ backend = "aws-prod"
 	op := cfg.Backends["onepass"]
 	if op.OpVault != "Engineering" {
 		t.Errorf("onepass OpVault = %q", op.OpVault)
+	}
+
+	az := cfg.Backends["azure"]
+	if az.AzureVault != "my-vault" {
+		t.Errorf("azure AzureVault = %q", az.AzureVault)
 	}
 
 	apiKey := cfg.GetSecretPolicy("API_KEY")
@@ -403,6 +412,9 @@ backends:
     region: us-east-1
     profile: production
     ttl: "10m"
+  azure:
+    type: azure-key-vault
+    azure_vault: my-vault
 
 secrets:
   API_KEY:
@@ -418,8 +430,11 @@ secrets:
 		t.Fatalf("LoadOrDefault YAML with backends: %v", err)
 	}
 
-	if len(cfg.Backends) != 1 {
-		t.Fatalf("expected 1 backend, got %d", len(cfg.Backends))
+	if az := cfg.Backends["azure"]; az.AzureVault != "my-vault" {
+		t.Errorf("azure AzureVault = %q", az.AzureVault)
+	}
+	if len(cfg.Backends) != 2 {
+		t.Fatalf("expected 2 backends, got %d", len(cfg.Backends))
 	}
 
 	aws := cfg.Backends["aws-prod"]

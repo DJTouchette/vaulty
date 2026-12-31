@@ -67,6 +67,9 @@ func newBackendListCmd() *cobra.Command {
 				if bc.OpVault != "" {
 					fmt.Printf("  op_vault=%s", bc.OpVault)
 				}
+				if bc.AzureVault != "" {
+					fmt.Printf("  azure_vault=%s", bc.AzureVault)
+				}
 				fmt.Println()
 			}
 			return nil
@@ -121,7 +124,13 @@ func newBackendPullCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pull <backend-name> <secret-name>",
 		Short: "Pull a secret from a backend into the local vault",
-		Args:  cobra.ExactArgs(2),
+		Long: `Copies one secret from a backend into the local vault. Nothing can use it until
+you say what for, with 'vaulty allow'.
+
+It keeps its name, except from Azure Key Vault, where names can't contain
+underscores: DATABASE-URL is stored as DATABASE_URL, so it works as an
+environment variable. Use --as to choose another name.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			backendName := args[0]
 			secretName := args[1]
@@ -146,7 +155,7 @@ func newBackendPullCmd() *cobra.Command {
 				return err
 			}
 
-			vaultName := secretName
+			vaultName := backend.LocalName(bc.Type, secretName)
 			if asName != "" {
 				vaultName = asName
 			}
@@ -156,6 +165,12 @@ func newBackendPullCmd() *cobra.Command {
 				return err
 			}
 			defer h.Vault.Zero()
+
+			// The user didn't type a converted name, so don't replace a secret that
+			// came from somewhere else.
+			if asName == "" && vaultName != secretName && h.Vault.Has(vaultName) && cfg.GetSecretPolicy(vaultName).Backend != backendName {
+				return fmt.Errorf("%s would be stored as %s, which already exists and didn't come from %s — pass --as %s to replace it, or --as another name", secretName, vaultName, backendName, vaultName)
+			}
 
 			h.Vault.Set(vaultName, value)
 
@@ -179,21 +194,22 @@ func newBackendPullCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&asName, "as", "", "store the secret under a different name in the vault")
+	cmd.Flags().StringVar(&asName, "as", "", "name to store the secret under in the vault")
 	return cmd
 }
 
 // toBackendConfig converts a policy.BackendConfig to a backend.BackendConfig.
 func toBackendConfig(pc policy.BackendConfig) backend.BackendConfig {
 	return backend.BackendConfig{
-		Type:     pc.Type,
-		Region:   pc.Region,
-		Profile:  pc.Profile,
-		Endpoint: pc.Endpoint,
-		Project:  pc.Project,
-		Addr:     pc.Addr,
-		Mount:    pc.Mount,
-		OpVault:  pc.OpVault,
-		TTL:      pc.TTL,
+		Type:       pc.Type,
+		Region:     pc.Region,
+		Profile:    pc.Profile,
+		Endpoint:   pc.Endpoint,
+		Project:    pc.Project,
+		Addr:       pc.Addr,
+		Mount:      pc.Mount,
+		OpVault:    pc.OpVault,
+		AzureVault: pc.AzureVault,
+		TTL:        pc.TTL,
 	}
 }
