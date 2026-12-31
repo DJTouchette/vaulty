@@ -198,7 +198,7 @@ vaulty backend pull azure DATABASE-URL            # stored as DATABASE_URL
 vaulty allow DATABASE_URL --commands psql
 ```
 
-Key Vault names can't contain underscores, so hyphens become underscores in the local vault, and a name that starts with a digit gets a leading `_`. Upper and lower case stay as you typed them. If that name already belongs to a secret from somewhere else, the pull stops. Choose any name with `--as <NAME>`.
+Key Vault names can't contain underscores, so hyphens become underscores in the local vault, and a name that starts with a digit gets a leading `_`. Upper and lower case stay as you typed them. If that name is taken by a secret that was never pulled from this backend, the pull stops. Otherwise it replaces the value and keeps the limits. Choose any name with `--as <NAME>`.
 
 ## Commands
 
