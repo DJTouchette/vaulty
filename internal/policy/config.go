@@ -13,15 +13,16 @@ import (
 
 // BackendConfig defines an external secret backend.
 type BackendConfig struct {
-	Type     string `toml:"type" yaml:"type"`
-	Region   string `toml:"region,omitempty" yaml:"region,omitempty"`
-	Profile  string `toml:"profile,omitempty" yaml:"profile,omitempty"`
-	Endpoint string `toml:"endpoint,omitempty" yaml:"endpoint,omitempty"`
-	Project  string `toml:"project,omitempty" yaml:"project,omitempty"`
-	Addr     string `toml:"addr,omitempty" yaml:"addr,omitempty"`
-	Mount    string `toml:"mount,omitempty" yaml:"mount,omitempty"`
-	OpVault  string `toml:"op_vault,omitempty" yaml:"op_vault,omitempty"`
-	TTL      string `toml:"ttl,omitempty" yaml:"ttl,omitempty"`
+	Type       string `toml:"type" yaml:"type"`
+	Region     string `toml:"region,omitempty" yaml:"region,omitempty"`
+	Profile    string `toml:"profile,omitempty" yaml:"profile,omitempty"`
+	Endpoint   string `toml:"endpoint,omitempty" yaml:"endpoint,omitempty"`
+	Project    string `toml:"project,omitempty" yaml:"project,omitempty"`
+	Addr       string `toml:"addr,omitempty" yaml:"addr,omitempty"`
+	Mount      string `toml:"mount,omitempty" yaml:"mount,omitempty"`
+	OpVault    string `toml:"op_vault,omitempty" yaml:"op_vault,omitempty"`
+	AzureVault string `toml:"azure_vault,omitempty" yaml:"azure_vault,omitempty"`
+	TTL        string `toml:"ttl,omitempty" yaml:"ttl,omitempty"`
 }
 
 // Config represents the parsed vaulty.toml or vaulty.yaml file.

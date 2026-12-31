@@ -183,7 +183,22 @@ Imported secrets can't be used until you say what for, with `vaulty allow`.
 
 Exports print real values only with `--reveal`. Files written with `--out` are readable only by you.
 
-`vaulty backend list`, `backend secrets <backend>` and `backend pull <backend> <secret>` copy secrets from AWS Secrets Manager, GCP Secret Manager, HashiCorp Vault or 1Password into the local vault. Define each one under `[backends.<name>]` in `vaulty.toml`.
+`vaulty backend list`, `backend secrets <backend>` and `backend pull <backend> <secret>` copy secrets from AWS Secrets Manager, GCP Secret Manager, HashiCorp Vault, 1Password or Azure Key Vault into the local vault. Define each one under `[backends.<name>]` in `vaulty.toml`. They use the provider's own CLI, so install that and sign in first. Pulled secrets need `vaulty allow` too.
+
+For Azure Key Vault, install [`az`](https://learn.microsoft.com/cli/azure/install-azure-cli) and run `az login`:
+
+```toml
+[backends.azure]
+type = "azure-key-vault"
+azure_vault = "my-vault"   # the name, not the URL
+```
+
+```bash
+vaulty backend pull azure DATABASE-URL            # stored as DATABASE_URL
+vaulty allow DATABASE_URL --commands psql
+```
+
+Key Vault names can't contain underscores, so hyphens become underscores in the local vault, and a name that starts with a digit gets a leading `_`. Upper and lower case stay as you typed them. If that name is taken by a secret that was never pulled from this backend, the pull stops. Otherwise it replaces the value and keeps the limits. Choose any name with `--as <NAME>`.
 
 ## Commands
 

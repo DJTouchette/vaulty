@@ -441,3 +441,53 @@ func TestProxyCommand(t *testing.T) {
 	}
 	s.fails("not in allowlist", "proxy", "GET", "https://other.example", "--secret", "API")
 }
+
+func TestAzureBackend(t *testing.T) {
+	s := newSandbox(t)
+	bin := filepath.Join(s.home, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$*" in
+*"secret list --vault-name=my-vault"*) echo '["DATABASE-URL"]' ;;
+*"secret show --vault-name=my-vault --name=DATABASE-URL"*) printf '%s\n' '"line-one\nline-two\n"' ;;
+*) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "az"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	s.writeConfig("[backends.azure]\ntype = \"azure-key-vault\"\nazure_vault = \"my-vault\"\n")
+	s.ok("init")
+	s.ok("start")
+
+	if out := s.ok("backend", "list"); !strings.Contains(out, "azure_vault=my-vault") {
+		t.Errorf("backend list printed %q", out)
+	}
+	if out := s.ok("backend", "secrets", "azure"); out != "DATABASE-URL\n" {
+		t.Errorf("backend secrets printed %q", out)
+	}
+	if out := s.ok("backend", "pull", "azure", "DATABASE-URL"); !strings.Contains(out, `stored as "DATABASE_URL"`) {
+		t.Errorf("backend pull printed %q", out)
+	}
+
+	// Unusable until allowed, then an ordinary environment variable.
+	s.fails("vaulty allow", "exec", "--secret", "DATABASE_URL", "--", "printenv", "DATABASE_URL")
+	s.ok("allow", "DATABASE_URL", "--commands", "printenv,test")
+	if out := s.ok("exec", "--secret", "DATABASE_URL", "--", "printenv", "DATABASE_URL"); !strings.Contains(out, "[VAULTY:DATABASE_URL]") {
+		t.Errorf("exec printed %q", out)
+	}
+	s.ok("exec", "--secret", "DATABASE_URL", "--", "test", "$DATABASE_URL", "=", "line-one\nline-two\n")
+
+	// Pulling again refreshes it, but a secret from elsewhere is not replaced
+	// under a name the user didn't type.
+	s.ok("backend", "pull", "azure", "DATABASE-URL")
+	s.ok("remove", "DATABASE_URL", "--yes")
+	s.ok("set", "DATABASE_URL", "--value", "set-by-hand", "--commands", "test")
+	s.fails("--as DATABASE_URL", "backend", "pull", "azure", "DATABASE-URL")
+	s.ok("exec", "--secret", "DATABASE_URL", "--", "test", "$DATABASE_URL", "=", "set-by-hand")
+	s.ok("backend", "pull", "azure", "DATABASE-URL", "--as", "DATABASE_URL")
+	s.ok("exec", "--secret", "DATABASE_URL", "--", "test", "$DATABASE_URL", "=", "line-one\nline-two\n")
+}
