@@ -4,12 +4,14 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch: # cut-release.yml starts this on the tag it makes
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,9 +22,15 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Notes for this version, if there are any, go above the list of commits.
+      - id: notes
+        env:
+          FILE: .github/release-notes/${{ github.ref_name }}.md
+        run: if [ -f "$FILE" ]; then echo "flag=--release-header=$FILE" >> "$GITHUB_OUTPUT"; fi
+
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
-          args: release --clean
+          args: release --clean ${{ steps.notes.outputs.flag }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
